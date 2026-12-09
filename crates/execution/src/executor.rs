@@ -5427,6 +5427,199 @@ mod tests {
         assert_eq!(slot1, U256::ZERO, "EXTCODEHASH of an absent account must be 0");
     }
 
+    /// A store that remembers which nodes were fetched from it.
+    ///
+    /// Node reads are the thing a segbuild segment records: it holds exactly
+    /// the nodes the build fetched, so a read this client does not issue is a
+    /// node the segment does not contain.
+    struct RecordingStore {
+        inner: Arc<MemoryTrieStore>,
+        read: std::sync::Mutex<std::collections::HashSet<Vec<u8>>>,
+    }
+
+    impl RecordingStore {
+        fn new(inner: Arc<MemoryTrieStore>) -> Self {
+            Self { inner, read: std::sync::Mutex::new(std::collections::HashSet::new()) }
+        }
+
+        fn take(&self) -> std::collections::HashSet<Vec<u8>> {
+            std::mem::take(&mut *self.read.lock().unwrap())
+        }
+    }
+
+    impl TrieStore for RecordingStore {
+        fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+            self.read.lock().unwrap().insert(key.to_vec());
+            self.inner.get(key)
+        }
+
+        fn put(&self, key: &[u8], value: &[u8]) {
+            self.inner.put(key, value)
+        }
+    }
+
+    /// EXTCODEHASH of an existing codeless account must read that account's
+    /// storage-prefix node, on the standard path as well as the legacy one.
+    ///
+    /// The flaw this guards against produced no wrong answer. rskj's
+    /// `getCodeHashStandard` tests `isContract` -- the storage-prefix node --
+    /// before it looks at the code cell; rustock's standard arm returned
+    /// `KEC("")` without looking. Both answers are `KEC("")`, so no state root
+    /// could see it. What saw it was a segbuild segment, which held the nodes
+    /// rustock read and therefore not this one, and an rskj replay against that
+    /// segment died on a missing node. EVM-043.
+    ///
+    /// So the assertion is about reads, not values: every node a walk to the
+    /// subject's storage-prefix key needs must also be read while the opcode
+    /// runs. Above iris300 (RSKIP169) the standard arm is the one taken.
+    ///
+    /// **This test fails today, and is ignored rather than deleted.** It
+    /// encodes a requirement the implementation does not meet: asking the host
+    /// for the marker is not enough, because the host answers from the journal
+    /// entry the account load just created and never reaches the trie. Matching
+    /// the reference's read set needs the read to happen at the database layer
+    /// -- `RskDatabase::has_contract_marker`, which does walk to
+    /// `storage_prefix_key` -- on the EXTCODEHASH path. Until that is done, a
+    /// segment built from a rustock replay will still lack these nodes and an
+    /// rskj replay against it will still die on them.
+    #[test]
+    #[ignore = "known gap: the marker is answered from the journal, so no trie read happens"]
+    fn extcodehash_reads_the_subjects_storage_prefix_node() {
+        use rustock_trie::{storage_key, storage_prefix_key};
+
+        let backing = Arc::new(MemoryTrieStore::new());
+        let store = Arc::new(RecordingStore::new(backing));
+        let mut root = TrieNode::empty();
+        let sender = Address::repeat_byte(0xAC);
+        let one_rbtc = U256::from(10u64).pow(U256::from(18));
+        root = put_account(&root, store.as_ref(), &sender, 0, one_rbtc);
+
+        // The subject: exists, has no code, and has storage -- the shape
+        // EVM-043 calls common, a contract whose constructor returned nothing.
+        // The storage makes its storage-prefix node a real node rather than a
+        // path that happens to end there.
+        let subject = Address::repeat_byte(0xE1);
+        let mut root = put_account(&root, store.as_ref(), &subject, 0, U256::ZERO);
+        root = root.put(
+            &TrieKeySlice::from_key(&storage_prefix_key(&subject)),
+            &[1],
+            store.as_ref(),
+        );
+        // Enough slots that the storage subtree is a node of its own rather
+        // than a few bytes embedded in its parent's encoding. An embedded node
+        // is fetched with its parent and so is captured by any build that
+        // captured the parent -- it is the separately stored ones that go
+        // missing, and every account in the real failures had storage.
+        for slot in 0u8..64 {
+            let mut word = [0u8; 32];
+            word[31] = slot;
+            word[0] = slot.wrapping_mul(7).wrapping_add(1);
+            root = root.put(
+                &TrieKeySlice::from_key(&storage_key(&subject, &B256::from(word))),
+                &[slot, 7, 7, 7, 7, 7, 7, 7],
+                store.as_ref(),
+            );
+        }
+
+        // Persist and then re-enter the trie through its hash, so the walk and
+        // the execution both have to fetch nodes rather than finding them
+        // already resolved in memory. An in-memory tree reads nothing, and a
+        // test against one would pass whatever the opcode did.
+        root.save(store.as_ref(), true);
+        let root = TrieNode::from_message(&root.to_message(store.as_ref()), store.as_ref());
+
+        let block_store = Arc::new(BlockStore::open(tempfile::tempdir().unwrap().path()).unwrap());
+        let executor = RskExecutor::new(RskHardforkConfig::mainnet(), block_store);
+
+        // What a walk to the storage-prefix key costs, in nodes.
+        store.take();
+        assert_eq!(
+            root.get(&TrieKeySlice::from_key(&storage_prefix_key(&subject)), store.as_ref()),
+            Some(vec![1]),
+            "the premise: the subject has a storage-prefix node to read"
+        );
+        let walk_reads = store.take();
+        assert!(!walk_reads.is_empty(), "the walk must have fetched something");
+
+        // Runtime: EXTCODEHASH(subject) -> slot 0; STOP.
+        let mut runtime: Vec<u8> = vec![0x73];
+        runtime.extend_from_slice(subject.as_slice());
+        runtime.extend_from_slice(&[0x3f, 0x60, 0x00, 0x55, 0x00]);
+
+        let rt_len = runtime.len() as u8;
+        let mut init = vec![0x60, rt_len, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, rt_len, 0x60, 0x00, 0xf3];
+        init.extend_from_slice(&runtime);
+
+        let deploy = rustock_core::Transaction {
+            nonce: 0,
+            gas_price: U256::from(0),
+            gas_limit: U256::from(1_000_000),
+            to: Bytes::new(),
+            value: U256::ZERO,
+            input: Bytes::from(init),
+            v: 0, r: U256::ZERO, s: U256::ZERO, cached_rlp: None,
+        };
+        // Above iris300 (#3,614,800), so RSKIP169 is active and EXTCODEHASH
+        // takes the standard arm -- the one that did not read the marker.
+        let header1 = dummy_header(3_700_000);
+        let r1 = executor
+            .execute_block(&header1, &[(deploy, sender)], &root, store.clone())
+            .expect("deploy block");
+        assert!(r1.tx_results[0].success, "deploy must succeed");
+        let deployed = sender.create(0);
+        let mut root2 =
+            crate::state::apply_state_changes(&root, store.as_ref(), &r1.state_changes, &r1.markers);
+        // Cold again: the tree the deploy produced is resolved in memory, and
+        // executing against it would read almost nothing. A replay always
+        // enters a block through its parent's state root, never through a tree
+        // it happens to be holding.
+        root2.save(store.as_ref(), true);
+        let root2 = TrieNode::from_message(&root2.to_message(store.as_ref()), store.as_ref());
+
+        let call = rustock_core::Transaction {
+            nonce: 1,
+            gas_price: U256::from(0),
+            gas_limit: U256::from(1_000_000),
+            to: Bytes::copy_from_slice(deployed.as_slice()),
+            value: U256::ZERO,
+            input: Bytes::new(),
+            v: 0, r: U256::ZERO, s: U256::ZERO, cached_rlp: None,
+        };
+        store.take();
+        let header2 = dummy_header(3_700_001);
+        let r2 = executor
+            .execute_block(&header2, &[(call, sender)], &root2, store.clone())
+            .expect("call block");
+        assert!(r2.tx_results[0].success, "the EXTCODEHASH call must succeed");
+        let execution_reads = store.take();
+
+        // The answer is unchanged by any of this, and is asserted so that a
+        // future change cannot buy the read by altering the result.
+        let slot0 = r2
+            .state_changes
+            .get(&deployed)
+            .expect("contract")
+            .storage
+            .get(&U256::ZERO)
+            .expect("slot 0")
+            .present_value;
+        assert_eq!(
+            B256::from(slot0.to_be_bytes()),
+            crate::rsk_instructions::KECCAK_EMPTY,
+            "an existing codeless account still hashes to keccak256(\"\")"
+        );
+
+        let missed: Vec<_> = walk_reads.difference(&execution_reads).collect();
+        assert!(
+            missed.is_empty(),
+            "EXTCODEHASH did not read {} of the {} node(s) a walk to the subject's \
+             storage-prefix key needs; a segment built from this read set would not \
+             contain them",
+            missed.len(),
+            walk_reads.len()
+        );
+    }
+
     /// Regression for mainnet #2,430,894: CHAINID (RSKIP152) and SELFBALANCE
     /// (RSKIP151) activate at papyrus200 while the SpecId stays PETERSBURG —
     /// revm's spec-checked impls halted NotActivated and the tx consumed its
