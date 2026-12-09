@@ -204,7 +204,14 @@ impl RawStorage {
     pub fn get_from_trie(&self, addr: Address, key: U256) -> Option<Vec<u8>> {
         let (store, root) = self.reader.as_ref()?;
         let trie_key = storage_key(&addr, &B256::from(key));
-        root.get(&TrieKeySlice::from_key(&trie_key), store.as_ref())
+        // Recorded for the same reason `RskDatabase::trie_get` records it: a
+        // store that cannot serve a node reports a hash, and only the key says
+        // what the hash was for. The Bridge's cells are read through here
+        // rather than through `storage_ref`, so without this every Bridge read
+        // is unattributable.
+        rustock_trie::read_context::with_key(&trie_key, || {
+            root.get(&TrieKeySlice::from_key(&trie_key), store.as_ref())
+        })
     }
 
     /// Write raw bytes at `(addr, key)`. Empty bytes delete the entry

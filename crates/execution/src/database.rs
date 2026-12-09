@@ -101,12 +101,16 @@ impl RskDatabase {
     /// against state the node does not have.
     fn trie_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, RskDbError> {
         let expanded = TrieKeySlice::from_key(key);
+        // Recorded for whoever has to explain a node the store could not
+        // serve: the hash names nothing, the key names what was being read.
+        rustock_trie::read_context::with_key(key, || {
         self.root.try_get(&expanded, self.store.as_ref()).map_err(|node| {
             RskDbError::MissingTrieNode {
                 node,
                 key: alloy_primitives::hex::encode_prefixed(key),
                 attribution: missing_node_attribution(self.store.as_ref()),
             }
+        })
         })
     }
 }
