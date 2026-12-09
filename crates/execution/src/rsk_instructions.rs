@@ -616,6 +616,16 @@ fn rsk_extcodehash<WIRE: InterpreterTypes, H: Host + ContractMarker + ?Sized>(
     } else if !codeless {
         code_hash
     } else if EXTCODEHASH_STANDARD.get() || context.host.code_saved_in_block(addr) {
+        // Read-set parity with the reference, not a change of answer. rskj's
+        // getCodeHashStandard tests `isContract` -- the storage-prefix node of
+        // BP-051 -- before it looks at the code cell, on this path as well as
+        // the legacy one below (`MutableRepository.getCodeHashStandard`,
+        // `getCodeHashNonStandard`). For an existing codeless account both
+        // arms answer KEC(""), so no state root can see the difference; what
+        // sees it is anything built from a read set. A segment built without
+        // this read lacks the node, and a reference replay against it dies on
+        // a missing node. EVM-043.
+        let _ = context.host.holds_contract_marker(addr);
         KECCAK_EMPTY
     } else {
         match context.host.holds_contract_marker(addr) {

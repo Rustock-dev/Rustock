@@ -5473,17 +5473,17 @@ mod tests {
     /// subject's storage-prefix key needs must also be read while the opcode
     /// runs. Above iris300 (RSKIP169) the standard arm is the one taken.
     ///
-    /// **This test fails today, and is ignored rather than deleted.** It
-    /// encodes a requirement the implementation does not meet: asking the host
-    /// for the marker is not enough, because the host answers from the journal
-    /// entry the account load just created and never reaches the trie. Matching
-    /// the reference's read set needs the read to happen at the database layer
-    /// -- `RskDatabase::has_contract_marker`, which does walk to
-    /// `storage_prefix_key` -- on the EXTCODEHASH path. Until that is done, a
-    /// segment built from a rustock replay will still lack these nodes and an
-    /// rskj replay against it will still die on them.
+    /// Two things make this test able to fail, and both took a wrong answer to
+    /// find. The subject needs a storage subtree large enough that its
+    /// storage-prefix node is stored under its own hash: an embedded node
+    /// travels inside its parent's encoding, so any build that captured the
+    /// parent captured it too, and a one-slot fixture passes whatever the
+    /// opcode does. And the walk that sets the expectation has to be measured
+    /// on the very tree the call block executes against: a block that writes
+    /// anything rewrites the path above, so a walk over an earlier tree reports
+    /// node hashes that execution has no reason to fetch and the test fails for
+    /// a reason that has nothing to do with the opcode.
     #[test]
-    #[ignore = "known gap: the marker is answered from the journal, so no trie read happens"]
     fn extcodehash_reads_the_subjects_storage_prefix_node() {
         use rustock_trie::{storage_key, storage_prefix_key};
 
@@ -5531,16 +5531,6 @@ mod tests {
         let block_store = Arc::new(BlockStore::open(tempfile::tempdir().unwrap().path()).unwrap());
         let executor = RskExecutor::new(RskHardforkConfig::mainnet(), block_store);
 
-        // What a walk to the storage-prefix key costs, in nodes.
-        store.take();
-        assert_eq!(
-            root.get(&TrieKeySlice::from_key(&storage_prefix_key(&subject)), store.as_ref()),
-            Some(vec![1]),
-            "the premise: the subject has a storage-prefix node to read"
-        );
-        let walk_reads = store.take();
-        assert!(!walk_reads.is_empty(), "the walk must have fetched something");
-
         // Runtime: EXTCODEHASH(subject) -> slot 0; STOP.
         let mut runtime: Vec<u8> = vec![0x73];
         runtime.extend_from_slice(subject.as_slice());
@@ -5585,6 +5575,20 @@ mod tests {
             input: Bytes::new(),
             v: 0, r: U256::ZERO, s: U256::ZERO, cached_rlp: None,
         };
+        // What a walk to the storage-prefix key costs, in nodes -- measured on
+        // the very tree the call block executes against. Measuring it on an
+        // earlier tree compares different nodes: a block that writes anything
+        // rewrites the path above, so the hashes differ even where the value
+        // does not.
+        store.take();
+        assert_eq!(
+            root2.get(&TrieKeySlice::from_key(&storage_prefix_key(&subject)), store.as_ref()),
+            Some(vec![1]),
+            "the premise: the subject has a storage-prefix node to read"
+        );
+        let walk_reads = store.take();
+        assert!(!walk_reads.is_empty(), "the walk must have fetched something");
+
         store.take();
         let header2 = dummy_header(3_700_001);
         let r2 = executor
