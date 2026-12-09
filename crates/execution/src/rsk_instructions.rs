@@ -611,6 +611,26 @@ fn rsk_extcodehash<WIRE: InterpreterTypes, H: Host + ContractMarker + ?Sized>(
     let exists = !load.is_empty;
     let code_hash = load.account.code_hash;
     let codeless = load.account.is_empty_code_hash() || code_hash.is_zero();
+    // Read-set parity with the reference, not a change of answer.
+    //
+    // rskj's getCodeHashStandard/getCodeHashNonStandard test `isContract` --
+    // the storage-prefix node of BP-051 -- as their second step, before they
+    // ever look at the code cell:
+    //
+    //     if (!isExist(addr))    return ZERO;
+    //     if (!isContract(addr)) return KECCAK_EMPTY;
+    //     ... only now the code key ...
+    //
+    // So the marker is read for every account that exists, whether or not it
+    // holds code. Reading it only on the codeless arms, as this did, misses
+    // the common case entirely: an ordinary contract with code answers from
+    // its code hash and the marker is never touched. That is what left four
+    // chunks of a segment set unable to serve an rskj replay.
+    //
+    // No state root can see this -- the answers below are unchanged -- but a
+    // segment set built from this read set can, and did. EVM-043.
+    let marker = if exists { context.host.holds_contract_marker(addr) } else { None };
+
     let result = if !exists {
         B256::ZERO
     } else if !codeless {
@@ -628,7 +648,7 @@ fn rsk_extcodehash<WIRE: InterpreterTypes, H: Host + ContractMarker + ?Sized>(
         let _ = context.host.holds_contract_marker(addr);
         KECCAK_EMPTY
     } else {
-        match context.host.holds_contract_marker(addr) {
+        match marker {
             Some(true) => {
                 // EVM-043. Only this arm differs from the standard rule --
                 // `Some(false)` gives the empty-code hash either way -- so

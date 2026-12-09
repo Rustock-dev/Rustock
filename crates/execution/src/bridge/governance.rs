@@ -274,7 +274,7 @@ fn execute_federation_change<CTX: crate::RskContextTr>(
         && federation_change_code(ctx, function, args, true, config, hardfork_cfg) == 1
     {
         let block_number = revm::context_interface::Block::number(ctx.block()).to::<u64>();
-        let pending = bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY);
+        let pending = load_pending_federation_bytes(ctx);
         let members = deserialize_pending_federation(&pending);
         if let Some(why) = unbuildable_federation(&members, config, hardfork_cfg, block_number) {
             return Err(why);
@@ -356,7 +356,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
     };
     match function {
         "create" => {
-            if !bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY).is_empty() {
+            if !load_pending_federation_bytes(ctx).is_empty() {
                 return -1; // PENDING_FEDERATION_ALREADY_EXISTS
             }
             // From RSKIP419 a committed federation waits as the proposed one
@@ -404,7 +404,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
                 };
                 StoredMember { btc, rsk, mst }
             };
-            let pending_data = bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY);
+            let pending_data = load_pending_federation_bytes(ctx);
             if pending_data.is_empty() {
                 return -1; // FEDERATION_NON_EXISTENT
             }
@@ -423,7 +423,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
             1
         }
         "commit" => {
-            let pending_data = bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY);
+            let pending_data = load_pending_federation_bytes(ctx);
             if pending_data.is_empty() {
                 return -1; // FEDERATION_NON_EXISTENT
             }
@@ -447,7 +447,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
             1
         }
         "rollback" => {
-            if bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY).is_empty() {
+            if load_pending_federation_bytes(ctx).is_empty() {
                 return -1; // FEDERATION_NON_EXISTENT
             }
             if dry_run {
@@ -491,6 +491,22 @@ pub(crate) fn active_federation_stored_format<CTX: crate::RskContextTr>(
     } else {
         config.genesis_federation_format
     }
+}
+
+/// Reads the pending federation, format cell first.
+///
+/// rskj `FederationStorageProviderImpl.getPendingFederation` asks for
+/// `pendingFederationFormatVersion` before the federation itself, because that
+/// is what picks the deserializer. This client infers the member encoding from
+/// the data and reaches the same federation, so the read changes no answer --
+/// only which nodes a replay touches, which is what a segment set records.
+///
+/// Separate from [`super::federation::load_stored_federation`] because the
+/// pending federation is not stored in that shape and is read directly, which
+/// is how it came to be missed when the other three were fixed. See BR-120.
+fn load_pending_federation_bytes<CTX: crate::RskContextTr>(ctx: &mut CTX) -> Vec<u8> {
+    let _ = bridge_load_bytes_named(ctx, super::storage::PENDING_FEDERATION_FORMAT_VERSION_KEY);
+    bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY)
 }
 
 /// rskj `FederationFormatVersion` for a federation built at `block_number`
