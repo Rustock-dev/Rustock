@@ -282,7 +282,7 @@ fn main() -> anyhow::Result<()> {
     let state_roots: Option<RskjTrieStore> = std::env::args()
         .position(|a| a == "--rskj-state-roots")
         .and_then(|i| std::env::args().nth(i + 1))
-        .map(|dir| RskjTrieStore::open_read_only(dir))
+        .map(RskjTrieStore::open_read_only)
         .transpose()?;
     if state_roots.is_some() {
         println!("translating header state roots through rskj's stateRoots database");
