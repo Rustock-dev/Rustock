@@ -274,7 +274,7 @@ fn execute_federation_change<CTX: crate::RskContextTr>(
         && federation_change_code(ctx, function, args, true, config, hardfork_cfg) == 1
     {
         let block_number = revm::context_interface::Block::number(ctx.block()).to::<u64>();
-        let pending = bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY);
+        let pending = load_pending_federation_bytes(ctx);
         let members = deserialize_pending_federation(&pending);
         if let Some(why) = unbuildable_federation(&members, config, hardfork_cfg, block_number) {
             return Err(why);
@@ -356,7 +356,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
     };
     match function {
         "create" => {
-            if !bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY).is_empty() {
+            if !load_pending_federation_bytes(ctx).is_empty() {
                 return -1; // PENDING_FEDERATION_ALREADY_EXISTS
             }
             // From RSKIP419 a committed federation waits as the proposed one
@@ -404,7 +404,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
                 };
                 StoredMember { btc, rsk, mst }
             };
-            let pending_data = bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY);
+            let pending_data = load_pending_federation_bytes(ctx);
             if pending_data.is_empty() {
                 return -1; // FEDERATION_NON_EXISTENT
             }
@@ -423,7 +423,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
             1
         }
         "commit" => {
-            let pending_data = bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY);
+            let pending_data = load_pending_federation_bytes(ctx);
             if pending_data.is_empty() {
                 return -1; // FEDERATION_NON_EXISTENT
             }
@@ -447,7 +447,7 @@ fn federation_change_code<CTX: crate::RskContextTr>(
             1
         }
         "rollback" => {
-            if bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY).is_empty() {
+            if load_pending_federation_bytes(ctx).is_empty() {
                 return -1; // FEDERATION_NON_EXISTENT
             }
             if dry_run {
@@ -458,6 +458,55 @@ fn federation_change_code<CTX: crate::RskContextTr>(
         }
         _ => -10, // NON_EXISTING_FUNCTION_CALLED
     }
+}
+
+/// The format version of the federation currently stored as the active one.
+///
+/// rskj `FederationStorageProviderImpl.getFederationFormatVersion`: the value
+/// in the cell, or `STANDARD_MULTISIG_FEDERATION` (1000) when there is no cell
+/// -- a pre-RSKIP123 only-BTC-keys federation. The genesis federation has no
+/// stored cell at all and takes the version its constants name
+/// (`FederationSupportImpl.getGenesisFederation`).
+///
+/// **Read, not derived.** The same number can be computed from the
+/// federation's creation height with [`federation_format_version`], and the two
+/// agree, because the cell only ever holds the template active when the
+/// federation was committed. They are not interchangeable even so: only one of
+/// them touches the trie, and the reference's reads are part of its observable
+/// behaviour. A segment set built by a replay that never issues this read does
+/// not contain the node, and a reference replay against that set dies on a
+/// missing node rather than disagreeing about a value. See BR-120, and
+/// `rejects_a_derived_format_when_the_cell_disagrees` below for what the
+/// difference looks like when the two do not agree.
+pub(crate) fn active_federation_stored_format<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    active_is_stored: bool,
+    config: &super::constants::BridgeConstants,
+) -> u64 {
+    if active_is_stored {
+        super::peg::federation_format_version_pub(
+            ctx,
+            super::storage::NEW_FEDERATION_FORMAT_VERSION_KEY,
+        )
+    } else {
+        config.genesis_federation_format
+    }
+}
+
+/// Reads the pending federation, format cell first.
+///
+/// rskj `FederationStorageProviderImpl.getPendingFederation` asks for
+/// `pendingFederationFormatVersion` before the federation itself, because that
+/// is what picks the deserializer. This client infers the member encoding from
+/// the data and reaches the same federation, so the read changes no answer --
+/// only which nodes a replay touches, which is what a segment set records.
+///
+/// Separate from [`super::federation::load_stored_federation`] because the
+/// pending federation is not stored in that shape and is read directly, which
+/// is how it came to be missed when the other three were fixed. See BR-120.
+fn load_pending_federation_bytes<CTX: crate::RskContextTr>(ctx: &mut CTX) -> Vec<u8> {
+    let _ = bridge_load_bytes_named(ctx, super::storage::PENDING_FEDERATION_FORMAT_VERSION_KEY);
+    bridge_load_bytes_named(ctx, PENDING_FEDERATION_KEY)
 }
 
 /// rskj `FederationFormatVersion` for a federation built at `block_number`
@@ -582,13 +631,20 @@ pub(crate) fn commit_proposed_federation<CTX: crate::RskContextTr>(
         ),
     };
     let old_keys: Vec<[u8; 33]> = old_members.iter().map(|m| m.btc).collect();
-    // A stored federation keeps the format its creation block gave it; the
-    // genesis federation, the one its constants name
+    // A stored federation keeps the format it was stored with, which the
+    // reference takes from the cell rather than recomputing
+    // (`FederationStorageProviderImpl.getFederationFormatVersion`); the genesis
+    // federation, the one its constants name
     // (`FederationSupportImpl.getGenesisFederation`).
-    let old_format = match &active {
-        Some(_) => federation_format_version(hardfork_cfg, old_block),
-        None => config.genesis_federation_format,
-    };
+    //
+    // Read rather than derived from `old_block`. The two agree -- the cell only
+    // ever holds the template active at the federation's creation height -- but
+    // only one of them touches the trie, and the reference's reads are part of
+    // its observable behaviour: a segment set built from a replay that never
+    // issues this read does not contain the node, and a reference replay
+    // against that set dies on a missing node rather than disagreeing. See
+    // BR-120.
+    let old_format = active_federation_stored_format(ctx, active.is_some(), config);
 
     // moveUTXOsFromNewToOldFederation.
     let active_utxos = load_federation_utxos(ctx, hardfork_cfg, block_number);
@@ -710,10 +766,13 @@ fn commit_pending_federation<CTX: crate::RskContextTr>(
     // built fed's by this block.
     // The genesis federation's type is the one its constants name
     // (`FederationSupportImpl.getGenesisFederation`).
-    let old_format = match &active {
-        Some(_) => federation_format_version(hardfork_cfg, old_block),
-        None => config.genesis_federation_format,
-    };
+    // Read, not derived: see the note on the same decision above. The cell
+    // holding the active federation's version is `newFederationFormatVersion`
+    // -- it is the active one until this call rotates it.
+    let old_format = active_federation_stored_format(ctx, active.is_some(), config);
+    // Derived, and correctly so: this federation is being built now, by this
+    // call, and has no stored cell yet. rskj computes it the same way
+    // (`PendingFederation.buildFederation`).
     let new_format = federation_format_version(hardfork_cfg, block_number);
 
     // Redeem scripts / hash160s: needed for the commit_federation event in BOTH
@@ -1584,6 +1643,82 @@ mod tests {
         expected.extend(member(&m1));
         assert_eq!(encoded, expected);
         assert_eq!(deserialize_pending_federation(&encoded), vec![m2, m1]);
+    }
+
+    /// The flaw this guards against: the active federation's format version was
+    /// computed from its creation height rather than read from its cell. The two
+    /// agree on mainnet, so nothing disagreed and nothing failed -- what broke
+    /// was a segment set built by a replay that never issued the read, which a
+    /// reference replay then walked off the end of.
+    ///
+    /// A value test cannot see a missing read, so this makes the two sources
+    /// disagree and pins which one wins. The cell says 2000; the creation height
+    /// is below RSKIP201, so the derivation would say 1000. The reference reads
+    /// the cell (`FederationStorageProviderImpl.getFederationFormatVersion`), so
+    /// 2000 is the answer, and the old code returned 1000 here.
+    #[test]
+    fn rejects_a_derived_format_when_the_cell_disagrees() {
+        use revm::MainContext;
+        let config = crate::bridge::constants::BridgeConstants::mainnet();
+        let hardforks = crate::hardfork::RskHardforkConfig::mainnet();
+        let mut ctx =
+            revm::Context::mainnet().with_chain(crate::raw_storage::RskChainExt::default());
+
+        let pre_rskip201_block = 1_591_010;
+        assert!(
+            !hardforks.has_rskip201(pre_rskip201_block),
+            "the premise: at this height the derivation answers 1000"
+        );
+        assert_eq!(federation_format_version(&hardforks, pre_rskip201_block), 1000);
+
+        crate::bridge::storage::bridge_store_bytes_named(
+            &mut ctx,
+            crate::bridge::storage::NEW_FEDERATION_FORMAT_VERSION_KEY,
+            &crate::bridge::serialization::rlp_encode_u64(2000),
+        );
+
+        assert_eq!(
+            active_federation_stored_format(&mut ctx, true, &config),
+            2000,
+            "the stored cell is the source of truth, not the creation height"
+        );
+    }
+
+    /// No cell: a pre-RSKIP123 federation was stored without one, and the
+    /// reference defaults to STANDARD_MULTISIG_FEDERATION rather than deriving
+    /// anything (`deserializeFederationAccordingToVersion`).
+    #[test]
+    fn an_absent_format_cell_is_standard_multisig() {
+        use revm::MainContext;
+        let config = crate::bridge::constants::BridgeConstants::mainnet();
+        let mut ctx =
+            revm::Context::mainnet().with_chain(crate::raw_storage::RskChainExt::default());
+
+        assert_eq!(active_federation_stored_format(&mut ctx, true, &config), 1000);
+    }
+
+    /// With no federation stored at all the question is not about a cell: the
+    /// genesis federation's version is the one the network's constants name,
+    /// and reading an absent cell would answer 1000 for a network whose genesis
+    /// federation is not standard multisig.
+    #[test]
+    fn with_no_stored_federation_the_genesis_constant_wins() {
+        use revm::MainContext;
+        let config = crate::bridge::constants::BridgeConstants::mainnet();
+        let mut ctx =
+            revm::Context::mainnet().with_chain(crate::raw_storage::RskChainExt::default());
+
+        // Even with a cell present, an unstored active federation ignores it.
+        crate::bridge::storage::bridge_store_bytes_named(
+            &mut ctx,
+            crate::bridge::storage::NEW_FEDERATION_FORMAT_VERSION_KEY,
+            &crate::bridge::serialization::rlp_encode_u64(3000),
+        );
+
+        assert_eq!(
+            active_federation_stored_format(&mut ctx, false, &config),
+            config.genesis_federation_format
+        );
     }
 
     /// The format-version cell value: rskj serializeInteger(1000) =

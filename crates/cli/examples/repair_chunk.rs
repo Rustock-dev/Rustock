@@ -131,8 +131,22 @@ impl TrieStore for PatchStore {
     fn put(&self, _key: &[u8], _value: &[u8]) {}
 }
 
-fn keys_to_walk() -> Vec<Vec<u8>> {
+/// Ordinary accounts whose storage-prefix node this chunk must be able to
+/// serve, given on the command line.
+///
+/// The Bridge cells above are a fixed list because the Bridge's shape is
+/// fixed. These are not: rskj reads an arbitrary account's storage-prefix node
+/// to answer `isContract` on every code-hash (`MutableRepository
+/// .getCodeHashStandard`), and which accounts those are depends on what the
+/// blocks in range happened to do. They come from a replay that found them --
+/// the key column of a survey -- rather than from anything that could be
+/// enumerated here.
+fn keys_to_walk_with(accounts: &[Address]) -> Vec<Vec<u8>> {
     let mut keys: Vec<Vec<u8>> = Vec::new();
+    for addr in accounts {
+        keys.push(account_key(addr));
+        keys.push(rustock_trie::storage_prefix_key(addr));
+    }
     for addr in all_rsk_precompile_addresses() {
         keys.push(account_key(&addr));
         keys.push(code_key(&addr));
@@ -237,7 +251,22 @@ fn main() -> anyhow::Result<()> {
         current_key: AtomicU64::new(u64::MAX), per_key: Mutex::new(HashMap::new()),
     };
 
-    let keys = keys_to_walk();
+    let accounts: Vec<Address> = args
+        .iter()
+        .position(|a| a == "--accounts")
+        .and_then(|i| args.get(i + 1))
+        .map(|csv| {
+            csv.split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().parse::<Address>().expect("--accounts takes 0x addresses"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !accounts.is_empty() {
+        println!("also walking the storage-prefix node of {} account(s)", accounts.len());
+    }
+
+    let keys = keys_to_walk_with(&accounts);
     let slices: Vec<TrieKeySlice> = keys.iter().map(|k| TrieKeySlice::from_key(k)).collect();
     let ckpt = format!("{chunk_dir}/repair.checkpoint");
     // A client executing block n reads at root(n-1), so the roots this range

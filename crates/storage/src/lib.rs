@@ -7,6 +7,7 @@ pub mod flat_trie_store;
 pub mod flat_migrate;
 pub mod counting_trie_store;
 pub mod rskj_import;
+pub use rskj_trie_store::RskjTrieStore;
 pub use position::{
     BlockRef, Cursor, ExecutionSwitch, LineageBreak, Transition, Validated, verify_local_coherence,
 };
