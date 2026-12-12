@@ -755,6 +755,24 @@ pub fn serialize_federation_multikey(
     ])
 }
 
+/// The cell holding a stored federation's format version, for each federation
+/// the Bridge keeps. Separate from the federation's own cell, and read
+/// alongside it (`FederationStorageProviderImpl.getFederationFormatVersion`).
+fn format_version_cell_for(storage_key: &str) -> Option<&'static str> {
+    use super::storage::{
+        NEW_FEDERATION_FORMAT_VERSION_KEY, NEW_FEDERATION_KEY, OLD_FEDERATION_FORMAT_VERSION_KEY,
+        OLD_FEDERATION_KEY, PENDING_FEDERATION_FORMAT_VERSION_KEY, PENDING_FEDERATION_KEY,
+        PROPOSED_FEDERATION_FORMAT_VERSION_KEY, PROPOSED_FEDERATION_KEY,
+    };
+    match storage_key {
+        NEW_FEDERATION_KEY => Some(NEW_FEDERATION_FORMAT_VERSION_KEY),
+        OLD_FEDERATION_KEY => Some(OLD_FEDERATION_FORMAT_VERSION_KEY),
+        PENDING_FEDERATION_KEY => Some(PENDING_FEDERATION_FORMAT_VERSION_KEY),
+        PROPOSED_FEDERATION_KEY => Some(PROPOSED_FEDERATION_FORMAT_VERSION_KEY),
+        _ => None,
+    }
+}
+
 pub fn load_stored_federation<CTX: crate::RskContextTr>(
     ctx: &mut CTX,
     storage_key: &str,
@@ -764,6 +782,22 @@ pub fn load_stored_federation<CTX: crate::RskContextTr>(
     if storage_key == NEW_FEDERATION_KEY {
         ctx.chain_mut().new_federation_read = true;
     }
+
+    // The reference reads the format cell on every load, because that is what
+    // it picks the deserializer with: `FederationStorageProviderImpl
+    // .getNewFederation` calls `BridgeSerializationUtils
+    // .deserializeFederationAccordingToVersion`, which asks for the version
+    // first. This client infers the member encoding from the data instead and
+    // reaches the same federation, so the read changes no answer.
+    //
+    // It changes which nodes a replay touches, and that is the point. A
+    // segment set built without this read does not hold the cell's path, and
+    // a reference replay against that set dies on a missing node at the first
+    // block that loads a federation -- which is most of them. Reading at the
+    // rotation sites alone is not enough: a rotation is rare and a load is
+    // not. See BR-120.
+    let _ = format_version_cell_for(storage_key).map(|cell| bridge_load_bytes_named(ctx, cell));
+
     let data = bridge_load_bytes_named(ctx, storage_key);
     if data.is_empty() {
         return None;

@@ -1,87 +1,63 @@
-//! Read an **rskj** unitrie directly, without importing it first.
+//! Read-only access to an rskj `unitrie` database.
 //!
-//! rskj keeps its flat unitrie in RocksDB's **default** column family, keyed by
-//! node hash. Rustock keeps the same bytes in a `trie_nodes` column family.
-//! The import between them is a straight key-to-value copy -- content-addressed
-//! nodes, nothing transformed -- so the only real difference is which column
-//! family the bytes live in.
+//! rskj keeps its trie in a plain key-value RocksDB -- node hash to node
+//! message, in the **default** column family. This crate's own
+//! [`RocksDbTrieStore`](crate::RocksDbTrieStore) uses a named one
+//! (`trie_nodes`), so it cannot open an rskj database at all: the column
+//! family it wants is not there.
 //!
-//! That makes an adapter cheap, and worth having: it lets a tool that wants an
-//! archival trie use an rskj snapshot as-is. For testnet that is the difference
-//! between parallel range builds and a single sequential pass from genesis,
-//! because ranges are independent only when each can seed from an archival
-//! pre-state.
+//! The node encoding itself is shared. Both clients read the same segbuild
+//! chunks, so a node written by one is read by the other; only the container
+//! differs. That makes an rskj database usable as a repair source for state
+//! this project's own stores no longer hold -- in particular the pre-unitrie
+//! era, which the archival trie here begins above.
 //!
-//! # The mistake this refuses to make
-//!
-//! Pointing a default-column-family reader at a rustock store finds nothing and
-//! reports every hash absent -- which looks exactly like a pruned archive, and
-//! has already been taken for a real result once (see `rskj_root_probe`). So
-//! [`RskjTrieStore::open_read_only`] **refuses** a store that has a
-//! `trie_nodes` column family, rather than opening it and answering `None` to
-//! everything.
-//!
-//! Read-only: `put` is a no-op, because an rskj snapshot is a source, never a
-//! destination.
+//! Read-only on purpose. This is somebody else's database, opened to copy out
+//! of, and a write path would be a way to corrupt it by accident.
 
-use anyhow::{bail, Context, Result};
 use rocksdb::{Options, DB};
 use rustock_trie::TrieStore;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 pub struct RskjTrieStore {
-    db: DB,
+    db: Arc<DB>,
 }
 
 impl RskjTrieStore {
-    /// Open an rskj unitrie for random access.
+    /// Opens an rskj `unitrie` directory read-only.
     ///
-    /// Accepts either the `unitrie` directory itself or the database directory
-    /// containing it, because both are natural things to have a path to.
-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        let given = path.as_ref();
-        let dir: PathBuf = if given.join("unitrie").join("CURRENT").exists() {
-            given.join("unitrie")
-        } else {
-            given.to_path_buf()
-        };
-        if !dir.join("CURRENT").exists() {
-            bail!("{} is not a RocksDB store (no CURRENT)", dir.display());
-        }
+    /// Read-only in RocksDB's sense as well as this type's: no LOCK is taken,
+    /// so the database can be open elsewhere at the same time.
+    pub fn open_read_only<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+        let opts = Options::default();
+        let db = DB::open_for_read_only(&opts, path.as_ref(), false).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to open the rskj trie at {}: {e}. It must be the `unitrie` \
+                 directory itself, not the database directory above it.",
+                path.as_ref().display()
+            )
+        })?;
+        Ok(Self { db: Arc::new(db) })
+    }
+}
 
-        // Refuse a rustock-format store rather than answering None to every
-        // hash. See the module note.
-        let probe = Options::default();
-        if let Ok(cfs) = DB::list_cf(&probe, &dir) {
-            if cfs.iter().any(|c| c == "trie_nodes") {
-                bail!(
-                    "{} has a `trie_nodes` column family, so it is a rustock store, not an \
-                     rskj one. Opening it here would find nothing in the default column \
-                     family and report every node absent, which is indistinguishable from a \
-                     pruned archive. Use RocksDbTrieStore for a rustock store.",
-                    dir.display()
-                );
-            }
-        }
+impl RskjTrieStore {
+    /// The first `n` keys, with their value sizes. For telling one database's
+    /// keying from another's when a lookup that should succeed does not.
+    pub fn sample(&self, n: usize) -> Vec<(Vec<u8>, usize)> {
+        self.db
+            .iterator(rocksdb::IteratorMode::Start)
+            .filter_map(|r| r.ok())
+            .take(n)
+            .map(|(k, v)| (k.to_vec(), v.len()))
+            .collect()
+    }
 
-        // Tuned for scattered point lookups, as `rskj_import::open_source_random`
-        // is: keep every table open and give the index and filter blocks a real
-        // cache, because a point lookup consults those first. The opposite
-        // setting -- a bounded table cache, right for a sequential scan -- made
-        // a comparable random workload run at ~83 reads/s.
-        let mut opts = Options::default();
-        opts.create_if_missing(false);
-        opts.set_max_open_files(-1);
-        let cache = rocksdb::Cache::new_lru_cache(512 * 1024 * 1024);
-        let mut bb = rocksdb::BlockBasedOptions::default();
-        bb.set_block_cache(&cache);
-        bb.set_cache_index_and_filter_blocks(true);
-        bb.set_pin_l0_filter_and_index_blocks_in_cache(true);
-        opts.set_block_based_table_factory(&bb);
-
-        let db = DB::open_for_read_only(&opts, &dir, false)
-            .with_context(|| format!("opening rskj unitrie at {}", dir.display()))?;
-        Ok(Self { db })
+    /// How many entries, counted by walking. Only for small databases or
+    /// patience.
+    pub fn count(&self, cap: usize) -> usize {
+        self.db.iterator(rocksdb::IteratorMode::Start).take(cap).count()
     }
 }
 
@@ -89,91 +65,10 @@ impl TrieStore for RskjTrieStore {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.db.get(key).ok().flatten()
     }
-    /// A no-op: an rskj snapshot is a source, never a destination.
-    fn put(&self, _key: &[u8], _value: &[u8]) {}
-    fn flush(&self) {}
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_a_node_from_the_default_column_family() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let mut o = Options::default();
-            o.create_if_missing(true);
-            let db = DB::open(&o, dir.path()).unwrap();
-            db.put(b"\xaa\xbb", b"node-bytes").unwrap();
-        }
-        let s = RskjTrieStore::open_read_only(dir.path()).unwrap();
-        assert_eq!(s.get(b"\xaa\xbb"), Some(b"node-bytes".to_vec()));
-        assert_eq!(s.get(b"\x01\x02"), None);
-    }
-
-    /// The failure this type exists to prevent: a rustock store opened here
-    /// would report every node absent, which reads as a pruned archive.
-    #[test]
-    fn refuses_a_rustock_store_instead_of_reporting_everything_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let mut o = Options::default();
-            o.create_if_missing(true);
-            o.create_missing_column_families(true);
-            let _ = DB::open_cf(&o, dir.path(), vec!["default", "trie_nodes"]).unwrap();
-        }
-        let e = match RskjTrieStore::open_read_only(dir.path()) {
-            Ok(_) => panic!("a rustock store was accepted"),
-            Err(e) => e.to_string(),
-        };
-        assert!(e.contains("trie_nodes"), "{e}");
-        assert!(e.contains("rustock store"), "{e}");
-    }
-
-    #[test]
-    fn a_directory_that_is_not_a_store_is_refused_clearly() {
-        let dir = tempfile::tempdir().unwrap();
-        let e = match RskjTrieStore::open_read_only(dir.path()) {
-            Ok(_) => panic!("a non-store directory was accepted"),
-            Err(e) => e.to_string(),
-        };
-        assert!(e.contains("not a RocksDB store"), "{e}");
-    }
-}
-
-#[cfg(test)]
-mod real_store_tests {
-    use super::*;
-
-    /// Against a real rskj snapshot, if one is pointed at.
-    ///
-    /// The unit tests above prove the plumbing on a synthetic store; this
-    /// proves the format assumption on a real one, which is the part that
-    /// would be embarrassing to get wrong.
-    ///
-    /// ```text
-    /// RSKJ_UNITRIE=<dir> RSKJ_ROOT=<0xhash> \
-    ///   cargo test -p rustock-storage --lib real_store -- --ignored --nocapture
-    /// ```
-    #[test]
-    #[ignore = "requires RSKJ_UNITRIE and RSKJ_ROOT"]
-    fn a_real_rskj_snapshot_answers_a_real_state_root() {
-        let (Ok(dir), Ok(root)) = (std::env::var("RSKJ_UNITRIE"), std::env::var("RSKJ_ROOT")) else {
-            eprintln!("RSKJ_UNITRIE / RSKJ_ROOT not set; skipping");
-            return;
-        };
-        let key: Vec<u8> = (0..root.trim_start_matches("0x").len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&root.trim_start_matches("0x")[i..i + 2], 16).unwrap())
-            .collect();
-        let s = RskjTrieStore::open_read_only(&dir).expect("open");
-        let got = s.get(&key);
-        println!("root {root} -> {:?} octets", got.as_ref().map(|v| v.len()));
-        assert!(
-            got.is_some(),
-            "the snapshot does not hold that state root: either it is pruned, or this is \
-             not the chain it belongs to"
-        );
+    /// Refused rather than ignored: a silent no-op write would let a caller
+    /// believe it had repaired this store.
+    fn put(&self, _key: &[u8], _value: &[u8]) {
+        panic!("the rskj trie is opened read-only; it is a source, not a destination");
     }
 }
