@@ -1,0 +1,70 @@
+# Every column-family write in the workspace, and what its key is made of.
+#
+#   <crate>/<path>::<function>   <class>   <key-kind>   [# note]
+#
+# Enforced by db_write_sites.rs. `class` is derived from the source and must
+# match it, so a function that *becomes* a read-modify-write, or that loses
+# its batch, fails the build. `key-kind` is the column no analysis can
+# supply: it is a claim about whether two threads can write this key at once
+# while meaning different things by it.
+#
+# Adding a database write means adding a line here. That is the point. Both
+# index bugs on this node were writes whose concurrency nobody had stated.
+#
+# class       single            one write statement
+#             batched           collected into a WriteBatch, applied atomically
+#             unbatched         several separate writes -- needs a `# reason`
+#             read-modify-write reads, changes, writes back -- needs a lock
+#
+# key-kind    unique-block-hash  the block's own hash; writers never collide
+#             content-addressed  key is a hash of the value; racers agree
+#             shared-height      block number; competing blocks share it
+#             shared-tx-hash     transaction hash; reorg branches share it
+#             composite-unique   key embeds a per-writer discriminator
+#             mixed              several kinds in one function; see the note
+
+cli/bootstrap_import.rs::put                             batched            content-addressed
+storage/cached_trie_store.rs::put                        single             content-addressed
+storage/epoch_backend.rs::delete                         single             content-addressed
+storage/epoch_backend.rs::put                            single             content-addressed
+storage/epoch_backend.rs::put_many                       batched            content-addressed
+storage/legacy_event_store.rs::add_coverage              single             shared-height
+storage/legacy_event_store.rs::put_events                batched            composite-unique
+storage/lib.rs::build_height_index                       batched            composite-unique
+storage/lib.rs::clear_snap_chunks                        batched            composite-unique
+storage/lib.rs::commit_executed_block                    batched            mixed              # receipts by block hash, index by transaction hash; the latter is why it locks
+storage/lib.rs::delete_body                              single             unique-block-hash
+storage/lib.rs::delete_canonical_hash                    single             shared-height
+storage/lib.rs::delete_frozen_headers                    single             unique-block-hash
+storage/lib.rs::ensure_canonical_lineage                 batched            shared-height
+storage/lib.rs::index_block_height                       single             composite-unique
+storage/lib.rs::index_canonical_batch                    batched            shared-height
+storage/lib.rs::put_body                                 single             unique-block-hash
+storage/lib.rs::put_bridge_event                         single             composite-unique
+storage/lib.rs::put_canonical_hash                       single             shared-height      # last write wins is the intent: the canonical hash at a height changes on reorg
+storage/lib.rs::put_header_number                        single             unique-block-hash
+storage/lib.rs::put_header_with_hash                     single             unique-block-hash
+storage/lib.rs::put_receipts                             single             unique-block-hash
+storage/lib.rs::put_snap_chunk                           single             composite-unique
+storage/lib.rs::put_total_difficulty                     single             unique-block-hash
+storage/lib.rs::put_total_difficulty_raw                 single             unique-block-hash
+storage/lib.rs::put_tx_index                             read-modify-write  shared-tx-hash     # the one that cost 25,688 blocks; see BlockStore::tx_index_write
+storage/lib.rs::remove_bridge_events                     batched            composite-unique
+storage/lib.rs::repair_canonical_lineage                 batched            shared-height
+storage/lib.rs::store_headers_batch                      batched            mixed              # header and total difficulty by block hash, height index by (number, hash)
+storage/position.rs::apply_holding                       batched            shared-height
+storage/position.rs::stage_drop_above                    single             shared-height
+storage/pruner.rs::prune_blocks                          batched            mixed              # bodies and receipts by block hash, canonical hash by height, index by transaction hash
+storage/rskj_import.rs::import_blocks                    batched            unique-block-hash
+storage/rskj_import.rs::import_receipts                  batched            unique-block-hash
+storage/rskj_import.rs::import_unitrie                   batched            content-addressed
+storage/rskj_import.rs::import_unitrie_parallel          batched            content-addressed
+storage/rskj_import.rs::load_metadata_from_dump          batched            mixed              # canonical hash by height, total difficulty by block hash
+storage/rskj_import.rs::rebuild_chain_metadata_in_memory batched            mixed              # canonical hash by height, total difficulty by block hash
+storage/silent_store.rs::add_coverage                    single             shared-height
+storage/silent_store.rs::add_gap                         single             shared-height
+storage/silent_store.rs::clear_gap                       single             shared-height
+storage/silent_store.rs::put_records                     batched            composite-unique
+storage/trie_snapshot.rs::write                          single             content-addressed
+storage/trie_store.rs::put                               single             content-addressed
+storage/trie_store.rs::put_many                          batched            content-addressed
