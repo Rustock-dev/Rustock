@@ -1137,7 +1137,23 @@ impl BlockProcessor {
         Ok(result)
     }
 
-    /// Execute and commit a block without header validation: store receipts.
+    /// Execute and commit a block without header validation: store receipts
+    /// **and index its transactions**.
+    ///
+    /// Goes through [`Self::commit_by_hash`] rather than writing receipts
+    /// directly. The two must not drift: a block whose receipts are stored
+    /// but whose transactions are not indexed is reachable by
+    /// `(block, index)` and by `eth_getLogs`, and invisible to
+    /// `eth_getTransactionByHash` and `eth_getTransactionReceipt` -- which
+    /// return `null`, the same answer they give for a transaction that never
+    /// existed. A caller cannot tell the two apart, so the failure is silent
+    /// and reads as "no such transaction".
+    ///
+    /// This path had no production caller when the divergence was introduced,
+    /// which is why nothing caught it. That is not a reason to leave a second
+    /// receipts writer that skips the index: the next caller would reintroduce
+    /// the hole, and the hole is not recoverable from the outside without a
+    /// full rescan (`cargo run --example repair_tx_index`).
     pub fn execute_and_commit(
         &self,
         block: &Block,
@@ -1145,10 +1161,7 @@ impl BlockProcessor {
         trie_store: Arc<dyn TrieStore>,
     ) -> Result<ProcessedBlock, ProcessError> {
         let result = self.execute_block(block, state_root, trie_store)?;
-        let hash = block.hash();
-        self.block_store
-            .put_receipts(hash, &result.receipts)
-            .map_err(ProcessError::Storage)?;
+        self.commit_by_hash(block, &result.receipts)?;
         Ok(result)
     }
 
@@ -2835,10 +2848,13 @@ mod tests {
         let production = SOURCE.split("#[cfg(test)]").next().unwrap();
         let writes = production.matches(".put_receipts(").count();
         assert_eq!(
-            writes, 2,
-            "put_receipts is called {writes} times in this crate's production code, not 2 \
-             (commit_by_hash and execute_and_commit). A new writer means the receipt index no \
-             longer proves this node executed the block -- see was_executed_locally."
+            writes, 1,
+            "put_receipts is called {writes} times in this crate's production code, not 1 \
+             (commit_by_hash alone). A new writer means the receipt index no longer proves \
+             this node executed the block -- see was_executed_locally -- and, if it skips \
+             `index_block_transactions`, leaves transactions reachable by (block, index) but \
+             invisible to eth_getTransactionByHash. `execute_and_commit` was the second writer \
+             and did exactly that; it now goes through commit_by_hash."
         );
         // The receipts of a block executed beside the chain are written by
         // `process_beside`, through `commit_by_hash`, which must not be
@@ -3221,6 +3237,79 @@ mod tests {
             result.unwrap_err(),
             ProcessError::OmmersHashMismatch { .. }
         ));
+    }
+
+    /// **The other commit path must index too.**
+    ///
+    /// `execute_and_commit` wrote receipts and skipped
+    /// `index_block_transactions`, leaving a block whose transactions resolve
+    /// by `(block, index)` and by `eth_getLogs` but not by hash. It had no
+    /// production caller, which is why nothing noticed -- but a second
+    /// receipts writer that skips the index is a loaded gun: the next caller
+    /// reintroduces a hole that cannot be seen from outside, because the RPC
+    /// answers `null`, exactly as it does for a transaction that never
+    /// existed.
+    ///
+    /// It now goes through `commit_by_hash`, so receipts and index cannot
+    /// drift apart. This pins that.
+    #[test]
+    fn execute_and_commit_also_indexes_transactions() {
+        let store = Arc::new(MemoryTrieStore::new());
+        let block_store = Arc::new(
+            BlockStore::open(tempfile::tempdir().unwrap().path()).unwrap(),
+        );
+        let chain_id = 33;
+
+        let key = SigningKey::from_slice(&[0x22u8; 32]).unwrap();
+        let sender = sender_address(&key);
+        let root = put_account(
+            &TrieNode::empty(), store.as_ref(), &sender, 0,
+            U256::from(10u64).pow(U256::from(18)),
+        );
+
+        let mut tx = Transaction {
+            nonce: 0,
+            gas_price: U256::from(1),
+            gas_limit: U256::from(100_000),
+            to: Bytes::copy_from_slice(Address::repeat_byte(0xCD).as_slice()),
+            value: U256::from(1),
+            input: Bytes::new(),
+            v: 0,
+            r: U256::ZERO,
+            s: U256::ZERO,
+            cached_rlp: None,
+        };
+        sign_tx(&mut tx, &key, chain_id);
+        let tx_hash = tx.tx_hash();
+
+        let processor = BlockProcessor::new(test_hardfork_cfg(), block_store.clone());
+        // `execute_and_commit` skips header validation, so the header needs no
+        // agreeing roots -- which is exactly why this path is easy to call and
+        // easy to get wrong.
+        let block = Block {
+            header: dummy_header(8_000_000),
+            transactions: vec![tx],
+            ommers: vec![],
+        };
+        let hash = block.hash();
+        processor
+            .execute_and_commit(&block, &root, store)
+            .expect("the fixture block must execute");
+
+        assert!(
+            block_store.receipts(hash).unwrap().is_some(),
+            "receipts must be stored"
+        );
+        let (found_block, index) = block_store
+            .tx_location(tx_hash)
+            .unwrap()
+            .expect(
+                "a committed block must index its transactions; without it \
+                 eth_getTransactionByHash answers null, which a caller cannot \
+                 tell from 'that transaction never existed'",
+            );
+        assert_eq!(found_block, hash);
+        assert_eq!(index, 0);
     }
 
     /// `eth_getTransactionReceipt` resolves a transaction hash through
