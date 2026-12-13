@@ -356,12 +356,24 @@ impl BlockStore {
                 if let Ok(Some((txs, _))) = self.body(hash) {
                     if config.receipts {
                         for tx in &txs {
-                            let mut buf = Vec::new();
-                            alloy_rlp::Encodable::encode(tx, &mut buf);
-                            let tx_hash = B256::from_slice(
-                                &<sha3::Keccak256 as sha3::Digest>::digest(&buf),
-                            );
-                            batch.delete_cf(cf_tx_index, tx_hash.as_slice());
+                            // `tx.tx_hash()`, not a fresh encode.
+                            //
+                            // The index is keyed by the hash of
+                            // `rlp_for_trie()` -- the bytes rskj hashed the
+                            // transaction by, kept in `cached_rlp` when the
+                            // transaction was read. Re-encoding canonically
+                            // here produces a different hash for any
+                            // transaction whose rskj encoding is not
+                            // canonical RLP, and reproducing those encodings
+                            // is the whole reason `cached_rlp` exists.
+                            //
+                            // The key computed that way does not exist, so
+                            // the delete silently does nothing and the entry
+                            // outlives the block it points at: a pruned block
+                            // still named by the index, resolving to a body
+                            // that is gone. `stats.transactions` counted them
+                            // as removed either way.
+                            batch.delete_cf(cf_tx_index, tx.tx_hash().as_slice());
                             stats.transactions += 1;
                         }
                     }
@@ -508,6 +520,91 @@ mod tests {
             store.set_exec_head(*top, B256::ZERO).unwrap();
         }
         hashes
+    }
+
+    /// **Pruning must delete the index entry it actually wrote.**
+    ///
+    /// The index is keyed by `tx.tx_hash()`, which hashes `rlp_for_trie()` --
+    /// the bytes rskj hashed the transaction by, kept in `cached_rlp`. The
+    /// pruner used to re-encode the transaction canonically and delete *that*
+    /// hash, which for any transaction whose rskj encoding is not canonical
+    /// RLP is a key that was never written.
+    ///
+    /// The delete then silently does nothing and the entry outlives the block
+    /// it names: a pruned block still reachable through the index, resolving
+    /// to a body that is gone. rskj writes a zero gas price as the byte 0x00,
+    /// which the federators' free bridge transactions carry, so this is an
+    /// ordinary transaction rather than a contrived one.
+    #[test]
+    fn pruning_removes_the_index_entry_under_the_canonical_hash() {
+        use alloy_primitives::Bytes;
+        use alloy_rlp::Encodable;
+        use rustock_core::Transaction;
+
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+        let hashes = chain(&store, 10_000);
+
+        let plain = Transaction {
+            nonce: 7,
+            gas_price: U256::ZERO,
+            gas_limit: U256::from(21_000u64),
+            to: Bytes::copy_from_slice(alloy_primitives::Address::repeat_byte(0xCC).as_slice()),
+            value: U256::from(5u64),
+            input: Bytes::new(),
+            v: 27,
+            r: U256::from(1u64),
+            s: U256::from(2u64),
+            cached_rlp: None,
+        };
+        let mut reencoded = Vec::new();
+        plain.encode(&mut reencoded);
+        // rskj keeps the zero gas price as 0x00 where canonical RLP writes 0x80.
+        assert_eq!(reencoded[1..3], [0x07, 0x80]);
+        let mut original = reencoded.clone();
+        original[2] = 0x00;
+        let tx =
+            <Transaction as alloy_rlp::Decodable>::decode(&mut original.as_slice()).unwrap();
+
+        let canonical = tx.tx_hash();
+        let reencoded_hash = {
+            use sha3::Digest;
+            B256::from_slice(&sha3::Keccak256::digest(&reencoded))
+        };
+        assert_ne!(
+            canonical, reencoded_hash,
+            "fixture is pointless unless the two hashes differ"
+        );
+
+        // Put it in a block well below the retention floor.
+        let doomed = hashes[1];
+        store.put_body(doomed, std::slice::from_ref(&tx), &[]).unwrap();
+        store.put_receipts(doomed, &[]).unwrap();
+        store.index_block_transactions(doomed, std::slice::from_ref(&tx)).unwrap();
+        assert!(
+            store.tx_location(canonical).unwrap().is_some(),
+            "the fixture must be indexed before it can be pruned"
+        );
+
+        let cfg = PruneConfig {
+            keep_depth: MIN_KEEP_DEPTH,
+            max_batch: 100_000,
+            bodies: true,
+            receipts: true,
+            ..PruneConfig::default()
+        };
+        store.prune_blocks(&cfg, 9_999).unwrap();
+
+        assert!(
+            store.body(doomed).unwrap().is_none(),
+            "the block must actually have been pruned, or this proves nothing"
+        );
+        assert_eq!(
+            store.tx_location(canonical).unwrap(),
+            None,
+            "the entry written under the canonical hash must be the one removed; \
+             deleting a re-encoded hash leaves it pointing at a body that is gone"
+        );
     }
 
     #[test]
