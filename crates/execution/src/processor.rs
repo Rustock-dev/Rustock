@@ -1278,19 +1278,16 @@ impl BlockProcessor {
     /// it writes are this node's witness that it executed the block (see
     /// [`Self::was_executed_locally`]).
     fn commit_by_hash(&self, block: &Block, receipts: &[Receipt]) -> Result<(), ProcessError> {
-        let hash = block.hash();
-        self.block_store
-            .put_receipts(hash, receipts)
-            .map_err(ProcessError::Storage)?;
-        // Receipts are stored by block hash, so without this the only way to
-        // reach one is to already know which block it is in:
+        // One batch, not two writes. Receipts are stored by block hash, so
+        // the only way to reach one is to know which block it is in:
         // `eth_getTransactionReceipt` resolves a transaction hash through
-        // `tx_location` first. Until this call existed, that lookup returned
-        // nothing for every block the node had ever executed.
+        // `tx_location` first. Receipts without that index are therefore
+        // unreachable by the key callers have -- and a store that holds the
+        // first write and not the second is exactly that state. Committing
+        // them together means it cannot arise, from a crash or otherwise.
         self.block_store
-            .index_block_transactions(hash, &block.transactions)
-            .map_err(ProcessError::Storage)?;
-        Ok(())
+            .commit_executed_block(block.hash(), receipts, &block.transactions)
+            .map_err(ProcessError::Storage)
     }
 
     /// What a processed block commits under its height: its Bridge events, and
@@ -2846,15 +2843,22 @@ mod tests {
     fn executed_locally_is_only_written_by_execution() {
         const SOURCE: &str = include_str!("processor.rs");
         let production = SOURCE.split("#[cfg(test)]").next().unwrap();
-        let writes = production.matches(".put_receipts(").count();
+        let commits = production.matches(".commit_executed_block(").count();
         assert_eq!(
-            writes, 1,
-            "put_receipts is called {writes} times in this crate's production code, not 1 \
-             (commit_by_hash alone). A new writer means the receipt index no longer proves \
-             this node executed the block -- see was_executed_locally -- and, if it skips \
-             `index_block_transactions`, leaves transactions reachable by (block, index) but \
-             invisible to eth_getTransactionByHash. `execute_and_commit` was the second writer \
-             and did exactly that; it now goes through commit_by_hash."
+            commits, 1,
+            "commit_executed_block is called {commits} times in this crate's production code, \
+             not 1 (commit_by_hash alone). A new writer means the receipt index no longer \
+             proves this node executed the block -- see was_executed_locally."
+        );
+        let raw = production.matches(".put_receipts(").count()
+            + production.matches(".index_block_transactions(").count();
+        assert_eq!(
+            raw, 0,
+            "{raw} call(s) write receipts or the transaction index directly. They are one fact \
+             and must be committed as one batch, through commit_executed_block: written \
+             separately, a crash between them leaves receipts the index cannot reach, and \
+             eth_getTransactionByHash answers null for a transaction that is plainly in the \
+             chain. `execute_and_commit` was the second writer and skipped the index entirely."
         );
         // The receipts of a block executed beside the chain are written by
         // `process_beside`, through `commit_by_hash`, which must not be

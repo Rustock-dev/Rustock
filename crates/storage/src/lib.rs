@@ -268,6 +268,22 @@ impl Default for ImportTuning {
 
 /// RLP-encodes a header exactly as the headers column family stores it
 /// ([`Header::encode_stored`]).
+/// A block's receipts as the store holds them: an RLP list.
+///
+/// Shared by [`BlockStore::put_receipts`] and
+/// [`BlockStore::commit_executed_block`] so the batched path cannot encode
+/// them differently from the single write it replaced.
+pub fn encode_receipts(receipts: &[Receipt]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for r in receipts {
+        r.encode(&mut payload);
+    }
+    let mut buf = Vec::with_capacity(payload.len() + 5);
+    RlpHeader { list: true, payload_length: payload.len() }.encode(&mut buf);
+    buf.extend_from_slice(&payload);
+    buf
+}
+
 pub fn encode_header(header: &Header) -> Vec<u8> {
     header.encode_stored()
 }
@@ -1729,18 +1745,90 @@ impl BlockStore {
 
 impl BlockStore {
     /// Stores receipts for a block, keyed by block hash.
+    /// Write a block's receipts alone.
+    ///
+    /// A block that has been executed should go through
+    /// [`Self::commit_executed_block`] instead, which writes the receipts and
+    /// the index entries as one atomic batch. This remains for callers that
+    /// genuinely have only receipts -- fixtures, imports and repair tools.
     pub fn put_receipts(&self, hash: B256, receipts: &[Receipt]) -> Result<()> {
-        let mut payload = Vec::new();
-        for r in receipts {
-            r.encode(&mut payload);
+        self.db
+            .put_cf(self.cf(CF_RECEIPTS)?, hash.as_slice(), encode_receipts(receipts))
+            .context("Failed to write receipts")
+    }
+
+    /// Commit everything an executed block adds to the store, atomically.
+    ///
+    /// Receipts and the transaction index are one fact, not two. A block
+    /// whose receipts are stored but whose transactions are not indexed is
+    /// reachable by `(block, index)` and through `eth_getLogs`, and invisible
+    /// to `eth_getTransactionByHash` and `eth_getTransactionReceipt` -- which
+    /// answer `null`, the same answer they give for a transaction that never
+    /// existed. A caller cannot tell those apart, so the half-written state
+    /// is silent.
+    ///
+    /// Writing them as two calls leaves a window in which exactly that state
+    /// is what the store holds. A lock does not close it: the window is open
+    /// to readers between the two writes, and open to a crash, a kill or a
+    /// returned error in a way no amount of mutual exclusion addresses. One
+    /// `WriteBatch` does close it -- RocksDB applies a batch atomically for
+    /// readers and recovers it all-or-nothing from the write-ahead log.
+    ///
+    /// The lock is still needed, and for the other hazard: appending to a
+    /// transaction's entry list is a read-modify-write, and a batch does not
+    /// serialise two writers that read the same list first. Batch for
+    /// atomicity, mutex for isolation; neither substitutes for the other.
+    pub fn commit_executed_block(
+        &self,
+        block_hash: B256,
+        receipts: &[Receipt],
+        transactions: &[Transaction],
+    ) -> Result<()> {
+        let cf_receipts = self.cf(CF_RECEIPTS)?;
+        let cf_tx_index = self.cf(CF_TX_INDEX)?;
+
+        // Taken before the first read, as in `put_tx_index`, and held until
+        // the batch is written: between them this thread reads entry lists
+        // that another appender must not change.
+        let _guard = self
+            .tx_index_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut batch = WriteBatch::default();
+        batch.put_cf(cf_receipts, block_hash.as_slice(), encode_receipts(receipts));
+
+        // A key written earlier in this batch is not visible to a read, so a
+        // transaction appearing twice would be read as absent both times and
+        // the second entry would overwrite the first. Writing one block's
+        // index entries sequentially used to make that self-correcting. Two
+        // identical transactions cannot both be valid in one block -- same
+        // sender, same nonce -- but `commit_executed_block` should not depend
+        // on its caller having checked.
+        let mut seen_in_this_block = std::collections::HashSet::new();
+
+        for (i, tx) in transactions.iter().enumerate() {
+            // `tx.tx_hash()` hashes `rlp_for_trie()`, the encoding rskj
+            // hashes the transaction by. See `index_block_transactions`.
+            let tx_hash = tx.tx_hash();
+            if !seen_in_this_block.insert(tx_hash) {
+                continue;
+            }
+            let mut entries = self.tx_index_bytes(tx_hash)?.unwrap_or_default();
+            if entries
+                .chunks_exact(Self::TX_INDEX_ENTRY)
+                .any(|entry| &entry[..32] == block_hash.as_slice())
+            {
+                continue;
+            }
+            entries.extend_from_slice(block_hash.as_slice());
+            entries.extend_from_slice(&(i as u32).to_be_bytes());
+            batch.put_cf(cf_tx_index, tx_hash.as_slice(), entries);
         }
-        let mut buf = Vec::with_capacity(payload.len() + 5);
-        RlpHeader { list: true, payload_length: payload.len() }.encode(&mut buf);
-        buf.extend_from_slice(&payload);
 
         self.db
-            .put_cf(self.cf(CF_RECEIPTS)?, hash.as_slice(), &buf)
-            .context("Failed to write receipts")
+            .write(batch)
+            .context("Failed to commit an executed block")
     }
 
     /// Reads receipts for a block by hash.
@@ -3949,6 +4037,183 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = BlockStore::open(dir.path()).unwrap();
         assert!(store.tx_location(B256::repeat_byte(0xFF)).unwrap().is_none());
+    }
+
+    /// **Receipts and the index must become visible together.**
+    ///
+    /// Written as two calls there is a window in which the store holds the
+    /// receipts and not the index. A reader in that window sees a block whose
+    /// receipts exist and whose transactions cannot be found by hash -- which
+    /// is indistinguishable, through the RPC, from a transaction that never
+    /// happened.
+    ///
+    /// This spins a reader against a committer and asserts the window is
+    /// never observed. It is a one-sided test: with the batch it can never
+    /// fail, and without it, it fails when the interleaving lands -- so a
+    /// pass is evidence and a failure is proof. Verified to fail against an
+    /// unbatched implementation of this same function before being relied on,
+    /// because a concurrency test that cannot fail is worse than none.
+    #[test]
+    fn commit_executed_block_is_atomic_for_readers() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(BlockStore::open(dir.path()).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        // The block the writer is *about* to commit. The reader has to watch
+        // the one in flight: a reader that only looks at blocks already
+        // committed never overlaps the window at all, and such a test passes
+        // against the unbatched version as happily as against this one.
+        let in_flight = Arc::new(AtomicU64::new(0));
+
+        const BLOCKS: u64 = 4_096;
+        let block_hash = |i: u64| B256::from(U256::from(i + 1));
+
+        let reader = {
+            let store = store.clone();
+            let done = done.clone();
+            let in_flight = in_flight.clone();
+            std::thread::spawn(move || {
+                let mut torn = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    let i = in_flight.load(Ordering::Relaxed);
+                    let hash = block_hash(i);
+                    // Receipts visible is the commit claiming to have
+                    // happened. The index entry must be visible with it.
+                    if store.receipts(hash).unwrap().is_some() {
+                        let tx_hash = dummy_tx(i).tx_hash();
+                        if !store.tx_index_lists_block(tx_hash, hash).unwrap() {
+                            torn.push(i);
+                        }
+                    }
+                }
+                torn
+            })
+        };
+
+        for i in 0..BLOCKS {
+            let tx = dummy_tx(i);
+            in_flight.store(i, Ordering::Relaxed);
+            store
+                .commit_executed_block(block_hash(i), &[], std::slice::from_ref(&tx))
+                .unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+
+        let torn = reader.join().unwrap();
+        assert!(
+            torn.is_empty(),
+            "{} block(s) were visible with receipts but no index entry, first {:?}: \
+             receipts and the index are one fact and must be written as one batch",
+            torn.len(),
+            torn.first()
+        );
+    }
+
+    /// Both halves actually land, and under the right keys.
+    #[test]
+    fn commit_executed_block_writes_receipts_and_the_index() {
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+        let hash = B256::repeat_byte(0xA1);
+        let txs: Vec<Transaction> = (0..3).map(dummy_tx).collect();
+
+        store.commit_executed_block(hash, &[], &txs).unwrap();
+
+        assert!(store.receipts(hash).unwrap().is_some(), "receipts must be stored");
+        for (i, tx) in txs.iter().enumerate() {
+            let (found, index) = store
+                .tx_location(tx.tx_hash())
+                .unwrap()
+                .expect("every transaction must be indexed");
+            assert_eq!(found, hash);
+            assert_eq!(index as usize, i);
+        }
+    }
+
+    /// It must still append for a second block, the reorg case the mutex is
+    /// there for, rather than replacing the first block's entry.
+    #[test]
+    fn commit_executed_block_appends_rather_than_replacing() {
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+        let tx = dummy_tx(7);
+        let branch = B256::repeat_byte(0x11);
+        let canonical = B256::repeat_byte(0x22);
+
+        store.commit_executed_block(branch, &[], std::slice::from_ref(&tx)).unwrap();
+        store.commit_executed_block(canonical, &[], std::slice::from_ref(&tx)).unwrap();
+        // Idempotent: committing the same block twice must not duplicate.
+        store.commit_executed_block(canonical, &[], std::slice::from_ref(&tx)).unwrap();
+
+        assert_eq!(
+            store.tx_locations(tx.tx_hash()).unwrap().len(),
+            2,
+            "both blocks, each once"
+        );
+        assert!(store.tx_index_lists_block(tx.tx_hash(), branch).unwrap());
+        assert!(store.tx_index_lists_block(tx.tx_hash(), canonical).unwrap());
+    }
+
+    /// A key put earlier in a batch is not visible to a read, so a repeated
+    /// transaction would be read as absent twice and the second entry would
+    /// overwrite the first. Sequential writes made that self-correcting; the
+    /// batch has to do it explicitly.
+    #[test]
+    fn commit_executed_block_tolerates_a_repeated_transaction() {
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+        let tx = dummy_tx(3);
+        let hash = B256::repeat_byte(0x5A);
+
+        store
+            .commit_executed_block(hash, &[], &[tx.clone(), tx.clone()])
+            .unwrap();
+
+        let locations = store.tx_locations(tx.tx_hash()).unwrap();
+        assert_eq!(locations.len(), 1, "one entry per block, not one per occurrence");
+        assert_eq!(locations[0], (hash, 0), "the first occurrence wins");
+    }
+
+    /// **The commit must be one batch and one write.**
+    ///
+    /// A `put_cf` straight to the database inside this function would be
+    /// outside the batch and so outside the atomicity it exists to provide,
+    /// while still passing every functional test above -- they observe the
+    /// end state, not the window. Pinned here because the difference is
+    /// invisible except under a crash.
+    #[test]
+    fn commit_executed_block_writes_exactly_one_batch() {
+        const SOURCE: &str = include_str!("lib.rs");
+        let production = SOURCE.split("#[cfg(test)]").next().unwrap();
+        let start = production
+            .find("pub fn commit_executed_block")
+            .expect("commit_executed_block must exist");
+        let rest = &production[start..];
+        let end = rest[1..].find("\n    ///").map(|i| i + 1).unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        assert!(body.contains("WriteBatch::default()"), "it must build a batch");
+        assert_eq!(
+            body.matches(".write(batch)").count(),
+            1,
+            "exactly one batch write: a second write is a second atomic unit"
+        );
+        assert_eq!(
+            body.matches("self.db\n            .put_cf").count()
+                + body.matches("self.db.put_cf").count(),
+            0,
+            "a direct put_cf here is outside the batch, and so outside the atomicity \
+             this function exists to provide"
+        );
+        let lock = body.find("tx_index_write").expect("it must take the index lock");
+        let read = body.find("tx_index_bytes").expect("it must read entry lists");
+        assert!(
+            lock < read,
+            "the lock must precede the reads: a batch is atomic but not isolated, and \
+             two committers appending to one transaction's list still lose an append"
+        );
     }
 
     /// The lock must be taken **before** the read, not between read and write.
