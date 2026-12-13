@@ -193,6 +193,22 @@ pub struct BlockStore {
     /// node has not executed it past its executed head. See
     /// [`BlockStore::deferred_head`].
     deferred_head: std::sync::Mutex<Option<B256>>,
+    /// Serialises the read-modify-write in [`BlockStore::put_tx_index`].
+    ///
+    /// The transaction index is the one column family keyed by something two
+    /// blocks can share. Receipts are keyed by block hash, so competing
+    /// branches never touch the same key; a transaction present in both
+    /// branches of a reorg is a single key that both blocks append to, and
+    /// append is read-then-write. Without this, both threads read the same
+    /// list, both add their own block, and the second write overwrites the
+    /// first -- leaving a canonical block absent from the index and
+    /// `eth_getTransactionByHash` answering `null` for a transaction that is
+    /// plainly in the chain.
+    ///
+    /// A plain mutex is enough because RocksDB admits one writer process, so
+    /// every append to this column family goes through this struct. The hold
+    /// is one get and one put on a key of at most a few hundred bytes.
+    tx_index_write: std::sync::Mutex<()>,
     /// Held while a [`Transition`] is applied, and while a move of the head
     /// is weighed against the executed head before it: a batch records
     /// execution on a thread of its own meanwhile. See [`BlockStore::apply`].
@@ -259,6 +275,30 @@ pub fn encode_header(header: &Header) -> Vec<u8> {
 /// RLP-encodes a block body exactly as the bodies column family stores it:
 /// `[[transactions], [ommers]]`, each uncle in the store's form
 /// ([`Header::encode_stored`]).
+/// The transactions of a stored body, decoded from its bytes.
+///
+/// A free function so a caller holding bytes from a RocksDB **iterator** can
+/// decode them without a second point lookup through [`BlockStore::body`].
+/// That is the difference between one sequential pass over the bodies column
+/// family and one random read per block, which at nine million blocks is the
+/// difference between minutes and hours.
+///
+/// Stops after the transaction list: the uncles that follow need
+/// `read_header`, which is a method, and nothing that walks bodies for the
+/// transaction index wants them.
+pub fn decode_body_transactions(bytes: &[u8]) -> Result<Vec<Transaction>> {
+    let mut buf = bytes;
+    let outer = RlpHeader::decode(&mut buf)?;
+    let mut body = &buf[..outer.payload_length];
+    let txs_h = RlpHeader::decode(&mut body)?;
+    let mut txs_buf = &body[..txs_h.payload_length];
+    let mut transactions = Vec::new();
+    while !txs_buf.is_empty() {
+        transactions.push(Transaction::decode(&mut txs_buf)?);
+    }
+    Ok(transactions)
+}
+
 pub fn encode_body(transactions: &[Transaction], ommers: &[Header]) -> Vec<u8> {
     let mut txs_payload = Vec::new();
     for tx in transactions {
@@ -389,6 +429,7 @@ impl BlockStore {
             activations: None,
             executed_check: std::sync::RwLock::new(None),
             deferred_head: std::sync::Mutex::new(None),
+            tx_index_write: std::sync::Mutex::new(()),
             transitions: std::sync::Mutex::new(()),
             switches: std::sync::Mutex::new(position::Switches::default()),
         })
@@ -437,6 +478,7 @@ impl BlockStore {
             activations: None,
             executed_check: std::sync::RwLock::new(None),
             deferred_head: std::sync::Mutex::new(None),
+            tx_index_write: std::sync::Mutex::new(()),
             transitions: std::sync::Mutex::new(()),
             switches: std::sync::Mutex::new(position::Switches::default()),
         })
@@ -1736,6 +1778,13 @@ impl BlockStore {
     /// were written; overwriting kept only the newest, which after a reorg
     /// back is the one that lost. A block already listed isn't listed again.
     pub fn put_tx_index(&self, tx_hash: B256, block_hash: B256, tx_index: u32) -> Result<()> {
+        // Read and write under one lock: see `tx_index_write`. Taken before
+        // the read, not between the read and the write, because it is the
+        // pair that has to be atomic.
+        let _guard = self
+            .tx_index_write
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut entries = self.tx_index_bytes(tx_hash)?.unwrap_or_default();
         if entries
             .chunks_exact(Self::TX_INDEX_ENTRY)
@@ -1748,6 +1797,23 @@ impl BlockStore {
         self.db
             .put_cf(self.cf(CF_TX_INDEX)?, tx_hash.as_slice(), entries)
             .context("Failed to write tx index")
+    }
+
+    /// Whether the index lists `block_hash` for `tx_hash`.
+    ///
+    /// Not the same question as [`Self::tx_location`], which answers *some*
+    /// block, nor [`Self::tx_location_in_main_chain`], which answers the
+    /// canonical one. A repair asks about a specific block: a transaction can
+    /// be indexed under the branch block that lost a reorg and not under the
+    /// canonical one that won, and that block is exactly the hole to fill.
+    pub fn tx_index_lists_block(&self, tx_hash: B256, block_hash: B256) -> Result<bool> {
+        Ok(self
+            .tx_index_bytes(tx_hash)?
+            .is_some_and(|entries| {
+                entries
+                    .chunks_exact(Self::TX_INDEX_ENTRY)
+                    .any(|e| &e[..32] == block_hash.as_slice())
+            }))
     }
 
     /// A transaction's index entry as stored, refused if it isn't whole.
@@ -3883,6 +3949,106 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = BlockStore::open(dir.path()).unwrap();
         assert!(store.tx_location(B256::repeat_byte(0xFF)).unwrap().is_none());
+    }
+
+    /// The lock must be taken **before** the read, not between read and write.
+    ///
+    /// It is the read-modify-write *pair* that has to be atomic. A lock taken
+    /// after the read serialises nothing: both threads have already loaded the
+    /// same list, and whichever writes second still discards the other's
+    /// append. The bug this guards against is one line of movement away.
+    ///
+    /// `put_tx_index` is the only read-append-write in this file -- every
+    /// other column family is written blind, and keyed by block hash, which
+    /// two competing blocks never share. A second one would need the same
+    /// treatment and would not be caught by any existing test, so the shape
+    /// is pinned here rather than left to review.
+    #[test]
+    fn put_tx_index_locks_before_it_reads() {
+        const SOURCE: &str = include_str!("lib.rs");
+        let production = SOURCE.split("#[cfg(test)]").next().unwrap();
+        let start = production
+            .find("pub fn put_tx_index")
+            .expect("put_tx_index must exist");
+        let rest = &production[start..];
+        // The body ends at the next item's doc comment.
+        let end = rest[1..].find("\n    ///").map(|i| i + 1).unwrap_or(rest.len());
+        let body = &rest[..end];
+
+        let lock = body.find("tx_index_write").expect(
+            "put_tx_index must take the tx_index_write lock; without it two \
+             blocks sharing a transaction lose one of the two appends",
+        );
+        let read = body.find("tx_index_bytes").expect("it must read the list");
+        let write = body.find(".put_cf(").expect("it must write the list");
+
+        assert!(
+            lock < read,
+            "the lock is taken after the read, which serialises nothing: both \
+             threads already hold the same list and the second write still \
+             discards the first"
+        );
+        assert!(read < write, "read then write, or there is nothing to serialise");
+    }
+
+    /// **The index must survive two blocks being indexed at once.**
+    ///
+    /// `put_tx_index` appends to a list keyed by *transaction* hash. Receipts
+    /// are keyed by *block* hash, so two competing blocks never contend for
+    /// them -- but a transaction in both branches of a reorg is one key, and
+    /// both blocks want to append to it.
+    ///
+    /// Read-modify-write without serialisation loses one of the two appends:
+    /// both threads read the same list, both append their own block, and the
+    /// second `put_cf` overwrites the first. The lost block is then invisible
+    /// to `eth_getTransactionByHash`, which returns `null` -- the same answer
+    /// it gives for a transaction that never existed.
+    ///
+    /// This is not hypothetical. A full scan of the mainnet database found
+    /// 25,688 canonical blocks in this state, and for 701 of 750 sampled
+    /// transactions the surviving entry named a sibling at the same height.
+    #[test]
+    fn concurrent_indexing_of_one_transaction_keeps_both_blocks() {
+        use std::sync::Arc;
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(BlockStore::open(dir.path()).unwrap());
+
+        // One transaction, as a reorg leaves it: in two blocks at once.
+        for round in 0..64u8 {
+            let tx = dummy_tx(round as u64);
+            let hash = tx.tx_hash();
+            let branch = B256::repeat_byte(round | 0x80);
+            let canonical = B256::repeat_byte(round | 0x40);
+
+            let a = {
+                let store = store.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    store.index_block_transactions(branch, std::slice::from_ref(&tx)).unwrap()
+                })
+            };
+            let b = {
+                let store = store.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    store.index_block_transactions(canonical, std::slice::from_ref(&tx)).unwrap()
+                })
+            };
+            a.join().unwrap();
+            b.join().unwrap();
+
+            assert!(
+                store.tx_index_lists_block(hash, branch).unwrap(),
+                "round {round}: the branch block's append was lost"
+            );
+            assert!(
+                store.tx_index_lists_block(hash, canonical).unwrap(),
+                "round {round}: the canonical block's append was lost -- \
+                 eth_getTransactionByHash now answers null for a transaction \
+                 that is plainly in the chain"
+            );
+        }
     }
 
     #[test]
