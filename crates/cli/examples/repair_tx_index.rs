@@ -302,7 +302,7 @@ fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 seen += 1;
-                if sample > 1 && seen % sample != 0 {
+                if sample > 1 && !seen.is_multiple_of(sample) {
                     continue;
                 }
                 local += 1;
@@ -490,7 +490,7 @@ fn main() -> anyhow::Result<()> {
             store.index_block_transactions(hash, &txs)?;
             counts.txs_written.fetch_add(txs.len() as u64, Ordering::Relaxed);
             blocks_done += 1;
-            if blocks_done % 1_000 == 0 {
+            if blocks_done.is_multiple_of(1_000) {
                 println!(
                     "  {:.1}% ({blocks_done}/{}), {:.0}s",
                     blocks_done as f64 / holes.len() as f64 * 100.0,

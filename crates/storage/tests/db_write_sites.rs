@@ -398,7 +398,19 @@ fn scan() -> BTreeMap<String, Derived> {
         for f in files {
             let text = std::fs::read_to_string(&f).unwrap_or_default();
             let production = strip_test_items(&strip_noise(&text));
-            let rel = f.strip_prefix(&src).unwrap_or(&f).to_string_lossy().to_string();
+            // Always `/`, never the platform separator: a site under a
+            // subdirectory would otherwise be `mining\\mod.rs` on Windows and
+            // `mining/mod.rs` elsewhere, so one platform would call it
+            // undeclared while the other called the manifest stale. Every
+            // site today is a top-level file, so this costs nothing and is
+            // only here for the one that is not.
+            let rel = f
+                .strip_prefix(&src)
+                .unwrap_or(&f)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             for (name, body) in functions(&production) {
                 if let Some(d) = derive(&body) {
                     found.insert(format!("{crate_name}/{rel}::{name}"), d);
