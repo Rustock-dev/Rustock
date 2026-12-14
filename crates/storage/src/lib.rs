@@ -17,6 +17,7 @@ pub mod trie_snapshot;
 pub mod trie_inspect;
 pub mod epoch_store;
 pub mod segbuild_boundaries;
+pub mod segbuild_manifest;
 pub mod window_store;
 pub mod position;
 pub mod pruner;

@@ -311,23 +311,38 @@ fn dir_mb(p: &Path) -> u64 {
     walk(p) / 1_048_576
 }
 
+/// Which segments to replay, from `MANIFEST` where there is one.
+///
+/// The file is authoritative because retired and abandoned directories sit
+/// alongside live ones with overlapping ranges, and opening one of those for
+/// a covered block misses every node. This tool scanned the directory
+/// instead, like every other reader, which is why nobody noticed that the
+/// builder stopped maintaining the file (#432).
+///
+/// Drift is printed rather than resolved. A directory the manifest omits is
+/// not opened -- it could be a retired one -- but it is named, because on
+/// this node four live segments were missing from the file and a silent
+/// reader would simply have replayed 15,368 fewer blocks.
 fn discover(segroot: &Path, have_baseline: bool) -> anyhow::Result<Vec<Segment>> {
+    use rustock_storage::segbuild_manifest::{self, SegmentKind, Source};
+
+    let set = segbuild_manifest::read(segroot)?;
+    println!("{}", set.summary());
+    if set.source == Source::Scan {
+        println!(
+            "  no MANIFEST: a directory scan cannot tell a retired segment from a live one, \
+             so an overlapping stale range would be replayed as if it were real"
+        );
+    }
+
     let mut out = Vec::new();
-    for e in std::fs::read_dir(segroot)?.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !e.path().is_dir() || name == "sealed" || name.contains("truncated-superseded") {
+    for seg in set.segments {
+        let name = seg.name();
+        if name.contains("truncated-superseded") {
             continue;
         }
-        // NNN-start-end
-        let parts: Vec<&str> = name.split('-').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let (start, end) = match (parts[1].parse::<u64>(), parts[2].parse::<u64>()) {
-            (Ok(a), Ok(b)) => (a, b),
-            _ => continue,
-        };
-        let dir = e.path().join("sealed");
+        let (start, end) = (seg.start, seg.end);
+        let dir = seg.dir.join("sealed");
         if !dir.join("CURRENT").exists() {
             continue; // empty or stale directory
         }
@@ -341,6 +356,22 @@ fn discover(segroot: &Path, have_baseline: bool) -> anyhow::Result<Vec<Segment>>
                  roots -- pass --baseline to check it"
             );
             continue;
+        }
+        // This replayer discards what it writes (`fn put(..) {}`), so the
+        // written nodes have to come from the segment when the materialized
+        // tree sheds one. A reduced segment does not carry them, and the
+        // failure without this check is a missing node partway through a
+        // long range, reported as a damaged store -- measured on
+        // `097-9230009-9420000`. Refusing here says what is actually wrong.
+        if !seg.kind.serves_discarded_writes() {
+            anyhow::bail!(
+                "{name} is a {} segment and this tool keeps no written nodes, so it cannot \
+                 replay it: every node the range writes would have to come from the segment, \
+                 and a reduced one carries none. Use a replayer that retains its writes, or \
+                 a {} segment.",
+                seg.kind.as_str(),
+                SegmentKind::ReadWrite.as_str()
+            );
         }
         out.push(Segment { name, dir, start, end, disk_mb });
     }
