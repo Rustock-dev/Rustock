@@ -92,10 +92,40 @@ every block's state root as it goes.
 
 ### 2.1 What this buys
 
-**The segment is exactly its range's read set.** A settled range of canonical
-blocks, re-executed in isolation, touches exactly the nodes that range needs.
+**The segment is determined by its range alone.** A settled range of canonical
+blocks, re-executed in isolation, touches exactly the nodes that range touches.
 No uncles, no beside-the-chain execution, no dependence on what the node did
-while it was syncing.
+while it was syncing. That determinism is the property this design buys, and
+it is what makes a segment verifiable: rebuild the range and you get the same
+contents.
+
+**What a segment actually holds, as against what it would need to hold.**
+Earlier revisions of this section said "the segment is exactly its range's
+read set". It is not, and the difference is worth stating because it bounds
+how large the set has to be.
+
+`WindowStore` captures **every node read or written** (`put` inserts, and
+`get` inserts on a hit from any layer), and on a hit in an older in-memory
+table it *copies the node forward* into the newest one so that each segment
+is self-contained for its own range. So a segment holds:
+
+* nodes the range read from state that already existed — **required**, since
+  nothing regenerates them;
+* nodes the range wrote — **not required for replay**, because re-executing
+  the range produces them again from the reads;
+* duplicates of hot nodes that several segments each captured.
+
+Only the first is needed to replay the range. Whether dropping the other two
+is worth doing is a size question and is measured in §2.1a rather than
+argued here.
+
+**What it does not hold, in either case.** A segment holds what its build
+*touched*, not the state at its heights. A node that was live throughout the
+range but that the build never read is in no segment. So the set is sound for
+replaying the code that built it and unsound as a general state source —
+§6.9d, and the reason #374 appeared to break mainnet consensus at
+#8,922,011. Keeping the written nodes does not change this: it narrows the
+hole without closing it, which makes it harder to notice rather than safer.
 
 **It cannot produce a wrong segment.** `build_segments` verifies every state
 root and aborts on a missing node. A failed build leaves no segment; it does not
@@ -111,6 +141,54 @@ real at the end.
 **The hot path keeps one invariant instead of five.** No mark, no pending
 buffer, no seal-at-boundary, no reconciliation, no fast-forward question. A
 counter and an append.
+
+### 2.1a How much of a segment is required: measured
+
+`crates/cli/examples/segment_read_set.rs` replays a segment's range with that
+segment as the only source of pre-existing state, through a store that keeps
+the replay's own writes separate from what it has to fetch. `put` goes to an
+in-memory map that is never counted; `get` checks that map first and only a
+miss falls through to the segment and is recorded. The recorded set is
+therefore the minimal segment for the range. Every state root is verified
+against its header, so a divergent replay reports a failure rather than a
+number.
+
+Sizes are raw key-plus-value bytes on both sides. One store is a compressed
+RocksDB and the other a map in memory, so comparing files would measure
+compression rather than contents; the key counts because a node costs its
+32-byte hash wherever it is held.
+
+Measured against this node's own segments, 2026-12-13:
+
+| segment | blocks | stored | required | removable |
+|---|---|---|---|---|
+| `919-9490770-9491161` | 392 | 48,441 nodes, 5.3 MB | 5,514 nodes, 1.1 MB | 79.1% |
+| `918-9490087-9490769` | 683 | 92,625 nodes, 10.1 MB | 9,924 nodes, 2.0 MB | 80.1% |
+| `917-9480594-9490086` | 9,493 | 1,587,564 nodes, 156.8 MB | 71,649 nodes, 9.7 MB | 93.8% |
+
+**The saving grows with range length**, because writes accumulate roughly
+linearly with blocks while *distinct* reads do not: the same hot nodes are
+read over and over, and each is required once. Within the 9,493-block range
+the required set went from 44,986 nodes at 5,000 blocks to 71,649 at 9,493 --
+1.9x the blocks for 1.6x the nodes, an exponent near 0.73. Extrapolated to a
+full-size segment at the 1 GB cut target, roughly 60,000 blocks at this
+range's 16.5 KB/block, a minimal segment would be a few per cent of the
+stored one.
+
+By node count the saving is slightly larger than by bytes (95.5% against
+93.8% for `917`), so the removable nodes are a little smaller than average --
+consistent with them being freshly written branch nodes.
+
+**What this does and does not license.** The required set is the minimum for
+*re-execution by the code that built the segment*. It is not the minimum for
+an arbitrary consumer: by §6.9d a segment is sound for the code that sealed
+it, and a consumer that reads state this replay never read would miss a node
+whose absence it cannot distinguish from a genuine one. The written nodes are
+not what protects against that -- a node neither read nor written by the range
+is absent either way -- but they do cover a consumer that seeds from inside
+the range, replays part of it, or reads the end state without replaying.
+Whether those are things a consumer does is a question about the consumer
+contract, not about this measurement.
 
 ### 2.2 What it costs
 
