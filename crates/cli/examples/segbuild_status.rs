@@ -110,6 +110,16 @@ fn main() -> Result<()> {
     println!("segment set   {segbuild_dir}");
     println!("trie store    {trie_dir} ({engine})");
     println!();
+    // What a *reader* would see, which is not the same thing as what the
+    // builder sees. `set_end` scans, because the builder has to know about
+    // the directory it just made; a consumer is told to select from MANIFEST
+    // instead, and the two drift (#432). Printing both is the point: this
+    // tool exists to answer "can this node extend the set", and "the
+    // authoritative index stopped four segments ago" is part of that answer.
+    match rustock_storage::segbuild_manifest::read(std::path::Path::new(&segbuild_dir)) {
+        Ok(set) => println!("  as a reader sees it {}", set.summary()),
+        Err(e) => println!("  as a reader sees it (could not read the set: {e})"),
+    }
     match set_end {
         Some(n) => println!("  set ends at         #{n}"),
         None => println!("  set ends at         (no NNN-start-end segment: nothing to extend)"),
