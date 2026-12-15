@@ -37,6 +37,7 @@
 use rustock_core::Block;
 use rustock_execution::hardfork::RskHardforkConfig;
 use rustock_execution::processor::BlockProcessor;
+use rustock_storage::window_store::{WindowConfig, WindowStore};
 use rustock_storage::{BlockStore, RocksDbTrieStore};
 use rustock_trie::{TrieNode, TrieStore};
 use std::collections::{HashMap, HashSet};
@@ -46,27 +47,44 @@ use std::sync::{Arc, RwLock};
 /// Re-root this often, as the builder does, to bound the materialized tree.
 const REROOT_EVERY: u64 = 500;
 
+/// What a written node costs a store that has to serve it from memory.
+///
+/// One fixed-size record per node, keyed by `[u8; 32]`, rather than three
+/// maps keyed by `Vec<u8>`. A `Vec` key is a heap allocation per entry and
+/// measured at 7x the bytes it holds (`window_store`); on a 136,000-block
+/// range -- about 18 million written nodes -- that is the difference between
+/// roughly a gigabyte and an OOM on this machine.
+#[derive(Clone, Copy, Default)]
+struct Resid {
+    /// Block of the most recent write. A rewrite restarts the clock, because
+    /// an eviction policy keyed on write time would see it put back.
+    written: u32,
+    /// Largest gap from a write to a later read: the residency a store must
+    /// offer for this node to be served from memory every time.
+    max_gap: u32,
+    /// Block of the last read, after which a consumer may evict it. This is
+    /// the value segbuild-LLW stores.
+    last_read: u32,
+}
+
 struct Probe {
     /// The segment under test, read-only.
     segment: RocksDbTrieStore,
     /// Nodes the replay produced, plus a cache of what it fetched. A hit here
     /// is never recorded as required: either the replay wrote it, or it was
     /// already counted on the first fetch.
-    own: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
+    ///
+    /// A `WindowStore`, not a map: it holds a bounded window in arenas and
+    /// spills the rest, where `HashMap<Vec<u8>, Vec<u8>>` measured at 7x the
+    /// bytes it holds. The largest segment here is 2 GB of nodes, which as a
+    /// map is an OOM and as a window is 512 MB resident.
+    own: WindowStore,
     /// Nodes the segment had to supply: key -> value length.
     required: RwLock<HashMap<Vec<u8>, usize>>,
-    /// Keys the replay wrote, and the block of the most recent write.
-    /// Distinct from `own`, which also caches what was fetched: these are
-    /// nodes the range *produced*.
-    written_at: RwLock<HashMap<Vec<u8>, u64>>,
-    /// Per written node, the largest gap in blocks between a write and a
-    /// later read of it. This is the residency a store would have to offer
-    /// to serve that node from memory: evict after N blocks and every node
-    /// whose gap exceeds N has to come from somewhere else.
-    max_gap: RwLock<HashMap<Vec<u8>, u64>>,
-    /// Per written node, the block of its last read: the point after which a
-    /// consumer may evict it. This is what segbuild-LLW stores.
-    last_read_at: RwLock<HashMap<Vec<u8>, u64>>,
+    /// Per node the replay wrote. Nodes it merely cached are not in here,
+    /// which is what separates "the replay produced this" from "the segment
+    /// supplied it".
+    resid: RwLock<HashMap<[u8; 32], Resid>>,
     /// The block being executed, for the gap above.
     block: AtomicU64,
     /// Of those, the ones something later read back. "Not required in the
@@ -82,20 +100,21 @@ struct Probe {
 
 impl TrieStore for Probe {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let hit = self.own.read().unwrap().get(key).cloned();
+        let hit = self.own.get(key);
         if let Some(v) = hit {
-            let written_at = self.written_at.read().unwrap().get(key).copied();
-            if let Some(w) = written_at {
-                self.written_then_read.write().unwrap().insert(key.to_vec());
-                // Gap from the most recent write, not the first: a rewrite
-                // puts the node back, so the clock restarts there.
-                let now = self.block.load(Ordering::Relaxed);
-                self.last_read_at.write().unwrap().insert(key.to_vec(), now);
-                let gap = now.saturating_sub(w);
-                let mut m = self.max_gap.write().unwrap();
-                let e = m.entry(key.to_vec()).or_insert(0);
-                if gap > *e {
-                    *e = gap;
+            if let Ok(k) = <[u8; 32]>::try_from(key) {
+                let now = self.block.load(Ordering::Relaxed) as u32;
+                let mut m = self.resid.write().unwrap();
+                if let Some(r) = m.get_mut(&k) {
+                    // Gap from the most recent write, not the first: a
+                    // rewrite puts the node back, so the clock restarts.
+                    let gap = now.saturating_sub(r.written);
+                    if gap > r.max_gap {
+                        r.max_gap = gap;
+                    }
+                    r.last_read = now;
+                    drop(m);
+                    self.written_then_read.write().unwrap().insert(key.to_vec());
                 }
             }
             return Some(v);
@@ -103,7 +122,7 @@ impl TrieStore for Probe {
         match self.segment.get(key) {
             Some(v) => {
                 self.required.write().unwrap().insert(key.to_vec(), v.len());
-                self.own.write().unwrap().insert(key.to_vec(), v.clone());
+                self.own.put(key, &v);
                 Some(v)
             }
             None => {
@@ -114,9 +133,12 @@ impl TrieStore for Probe {
     }
 
     fn put(&self, key: &[u8], value: &[u8]) {
-        let b = self.block.load(Ordering::Relaxed);
-        self.written_at.write().unwrap().insert(key.to_vec(), b);
-        self.own.write().unwrap().insert(key.to_vec(), value.to_vec());
+        if let Ok(k) = <[u8; 32]>::try_from(key) {
+            let b = self.block.load(Ordering::Relaxed) as u32;
+            let mut m = self.resid.write().unwrap();
+            m.entry(k).or_default().written = b;
+        }
+        self.own.put(key, value);
     }
 }
 
@@ -181,12 +203,20 @@ fn main() -> anyhow::Result<()> {
         println!("  replaying      #{start}..#{last} only (limited)");
     }
 
+    let tmp = std::env::var("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("segment-read-set-{start}-{end}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
     let probe = Arc::new(Probe {
         segment,
-        own: RwLock::new(HashMap::new()),
-        written_at: RwLock::new(HashMap::new()),
-        max_gap: RwLock::new(HashMap::new()),
-        last_read_at: RwLock::new(HashMap::new()),
+        own: WindowStore::new(
+            WindowConfig { seal_bytes: 256 * 1024 * 1024, tables: 2, dir: tmp.clone() },
+            None,
+        )?,
+        resid: RwLock::new(HashMap::new()),
         block: AtomicU64::new(0),
         written_then_read: RwLock::new(HashSet::new()),
         required: RwLock::new(HashMap::new()),
@@ -220,6 +250,7 @@ fn main() -> anyhow::Result<()> {
     let mut done = 0u64;
     for n in start..=last {
         probe.block.store(n, Ordering::Relaxed);
+        probe.own.set_block(n);
         let hash = blocks
             .canonical_hash(n)?
             .ok_or_else(|| anyhow::anyhow!("no canonical hash at #{n}"))?;
@@ -263,7 +294,9 @@ fn main() -> anyhow::Result<()> {
 
     println!("\nreplayed {done} block(s), every state root verified, in {:.1}s",
         t0.elapsed().as_secs_f64());
-    let written = probe.written_at.read().unwrap().len() as u64;
+    probe.own.finish()?;
+    let resid = probe.resid.read().unwrap();
+    let written = resid.len() as u64;
     let read_back = probe.written_then_read.read().unwrap().len() as u64;
     println!("  required       {req_nodes} nodes, {:.1} MB", mb(req_bytes));
     println!(
@@ -284,10 +317,10 @@ fn main() -> anyhow::Result<()> {
 
     // How long a written node has to stay resident before its last read.
     {
-        let gaps = probe.max_gap.read().unwrap();
-        let never = written.saturating_sub(gaps.len() as u64);
+        let never = resid.values().filter(|r| r.max_gap == 0 && r.last_read == 0).count() as u64;
         let mut buckets: Vec<(u64, u64)> = Vec::new();
-        for g in gaps.values() {
+        for g in resid.values().filter(|r| r.last_read != 0).map(|r| r.max_gap as u64) {
+            let g = &g;
             match buckets.iter_mut().find(|(k, _)| k == g) {
                 Some((_, c)) => *c += 1,
                 None => buckets.push((*g, 1)),
@@ -314,11 +347,10 @@ fn main() -> anyhow::Result<()> {
         // storing the *needed residency* rather than a flag would achieve,
         // evicting each node exactly when its last read has passed.
         {
-            let w = probe.written_at.read().unwrap();
             let mut delta: HashMap<u64, i64> = HashMap::new();
-            for (k, wb) in w.iter() {
-                let gap = gaps.get(k).copied().unwrap_or(0);
-                *delta.entry(*wb).or_insert(0) += 1;
+            for r in resid.values() {
+                let (wb, gap) = (r.written as u64, r.max_gap as u64);
+                *delta.entry(wb).or_insert(0) += 1;
                 *delta.entry(wb + gap + 1).or_insert(0) -= 1;
             }
             let mut keys: Vec<u64> = delta.keys().copied().collect();
@@ -342,7 +374,6 @@ fn main() -> anyhow::Result<()> {
         // lists few but holds a longer window. Both terms are computed the
         // same way for every N so the rows are comparable.
         {
-            let w = probe.written_at.read().unwrap();
             let per_block = written as f64 / done.max(1) as f64;
             println!(
                 "\nchoosing the cutoff N (writes/block {per_block:.0}):\n                   {:<5} {:>12} {:>11} {:>10} {:>10} {:>9}",
@@ -352,13 +383,13 @@ fn main() -> anyhow::Result<()> {
                 // peak live among the nodes LLW would list
                 let mut delta: HashMap<u64, i64> = HashMap::new();
                 let mut listed = 0u64;
-                for (k, wb) in w.iter() {
-                    let gap = gaps.get(k).copied().unwrap_or(0);
-                    if gap <= n {
+                for r in resid.values() {
+                    let (wb, gap) = (r.written as u64, r.max_gap as u64);
+                    if gap <= n || r.last_read == 0 {
                         continue;
                     }
                     listed += 1;
-                    *delta.entry(*wb).or_insert(0) += 1;
+                    *delta.entry(wb).or_insert(0) += 1;
                     *delta.entry(wb + gap + 1).or_insert(0) -= 1;
                 }
                 let mut keys: Vec<u64> = delta.keys().copied().collect();
@@ -381,7 +412,7 @@ fn main() -> anyhow::Result<()> {
 
         println!("\nif a written node is evicted after N blocks, the keys that must be\n                  marked in the segment instead (33 bytes each: 32 of key, 1 of payload):");
         for n in [0u64, 1, 2, 3, 5, 10, 20, 50, 100, 500] {
-            let over = gaps.values().filter(|g| **g > n).count() as u64;
+            let over = resid.values().filter(|r| r.last_read != 0 && r.max_gap as u64 > n).count() as u64;
             println!(
                 "  N={n:<4} {over:>10} key(s) ({:.2}% of writes), {:.1} MB of markers",
                 100.0 * over as f64 / written.max(1) as f64,
@@ -404,8 +435,7 @@ fn main() -> anyhow::Result<()> {
     };
     if let Some(dir) = flag("--llw") {
         let cutoff: u64 = flag("--cutoff").and_then(|s| s.parse().ok()).unwrap_or(1);
-        let gaps = probe.max_gap.read().unwrap();
-        let last_read = probe.last_read_at.read().unwrap();
+
 
         let out = std::path::Path::new(&dir).join(format!("{start}-{end}"));
         if out.exists() {
@@ -416,12 +446,11 @@ fn main() -> anyhow::Result<()> {
         let db = rocksdb::DB::open(&opts, &out)?;
         let mut batch = rocksdb::WriteBatch::default();
         let (mut listed, mut bytes) = (0u64, 0u64);
-        for (k, g) in gaps.iter() {
-            if *g <= cutoff {
+        for (k, r) in resid.iter() {
+            if r.last_read == 0 || r.max_gap as u64 <= cutoff {
                 continue;
             }
-            let Some(expiry) = last_read.get(k) else { continue };
-            batch.put(k, (*expiry as u32).to_be_bytes());
+            batch.put(k, r.last_read.to_be_bytes());
             listed += 1;
             bytes += (k.len() + 4) as u64;
             if listed.is_multiple_of(4096) {
@@ -459,5 +488,7 @@ fn main() -> anyhow::Result<()> {
         println!("\nPartial replay: no saving figure, since the rest of the range would\n\
                   require more of the segment.");
     }
+    drop(resid);
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
