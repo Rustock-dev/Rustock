@@ -37,7 +37,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const REROOT_EVERY: u64 = 500;
+/// How often the replay drops its in-memory trie and re-seeds from the state
+/// root in the store. This is not a performance knob: it decides *which reads
+/// reach the store at all*. Carrying the graph hides every node already
+/// materialised in it, so a large value makes this replay need less than a
+/// consumer that re-seeds every block -- which is what rskj's ExecuteBlocksAuto
+/// does. Pass `--reroot 1` to replay the way rskj reads.
+const REROOT_DEFAULT: u64 = 500;
 
 /// The replay's own writes: `n` blocks of everything, plus the listed ones
 /// until they expire.
@@ -90,6 +96,14 @@ impl Resident {
                 self.pinned.insert(k, (expiry, value.to_vec().into_boxed_slice()));
                 self.by_expiry.entry(expiry).or_default().push(k);
             }
+        }
+        // Creation-based, matching the producer. A rewrite stores identical
+        // bytes, so letting it extend the window would make this replay more
+        // forgiving than the listing assumes -- and a test more forgiving
+        // than reality proves nothing. Pinning above still runs on every
+        // write, because a listed node must be re-pinned when rewritten.
+        if self.window.contains_key(&k) {
+            return;
         }
         self.window.insert(k, (block, value.to_vec().into_boxed_slice()));
         if let Some((_, back)) = self.by_block.back_mut() {
@@ -152,6 +166,12 @@ fn main() -> anyhow::Result<()> {
         .and_then(|i| a.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
+    let reroot: u64 = a
+        .iter()
+        .position(|x| x == "--reroot")
+        .and_then(|i| a.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(REROOT_DEFAULT);
     let parts: Vec<&str> = name.split('-').collect();
     anyhow::ensure!(parts.len() == 3, "{name} is not a NNN-start-end segment name");
     let (start, end): (u64, u64) = (parts[1].parse()?, parts[2].parse()?);
@@ -181,6 +201,7 @@ fn main() -> anyhow::Result<()> {
     println!("segment   {name}  #{start}..#{end}  ({} blocks)", end - start + 1);
     println!("listing   {} entries, loaded in {load_secs:.1}s", listing.len());
     println!("window    n = {n} blocks, no fallback store");
+    println!("reroot    every {reroot} block(s)");
 
     let store = Arc::new(Store {
         resident: Mutex::new(Resident {
@@ -236,7 +257,7 @@ fn main() -> anyhow::Result<()> {
         let root_hash = p.state_root_hash;
         root = p.new_state_root;
         done += 1;
-        if done.is_multiple_of(REROOT_EVERY) {
+        if done.is_multiple_of(reroot) {
             if let Some(d) = trie.get(root_hash.as_slice()) {
                 root = TrieNode::from_message(&d, trie.as_ref());
             }

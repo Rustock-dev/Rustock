@@ -92,6 +92,23 @@ struct Probe {
     /// separates them: a node written at block n and read at block n+1 is
     /// read, and still removable.
     written_then_read: RwLock<HashSet<Vec<u8>>>,
+    /// One node to report on: what happened to it, and when. A reduced segment
+    /// that is short of a node leaves two possibilities -- the range never read
+    /// it, or the range wrote it and the drop was correct but the consumer
+    /// differs -- and only watching the node itself tells them apart.
+    watch: Option<[u8; 32]>,
+    /// Written nodes that this replay had already fetched from the segment.
+    ///
+    /// Re-emitting a node that was read moments earlier is work with no
+    /// result: the store has those bytes. rskj does not do it, because a node
+    /// from `Trie.fromMessage` reports `wasSaved()` and `save` returns on it.
+    /// rustock's `try_from_message` sets `saved: false`, so the node is
+    /// written back the next time a subtree containing it is saved.
+    ///
+    /// It also decides how client-specific a reduced segment is: a node that
+    /// was fetched *and* written is currently classified as derivable and
+    /// dropped, when it was plainly an import.
+    rewritten_after_fetch: RwLock<HashSet<Vec<u8>>>,
     /// Reads the segment could not serve. Must be zero for the run to mean
     /// anything -- a segment that under-covers its own range is a different
     /// finding, and a louder one.
@@ -133,6 +150,15 @@ impl TrieStore for Probe {
     }
 
     fn put(&self, key: &[u8], value: &[u8]) {
+        if self.required.read().unwrap().contains_key(key) {
+            self.rewritten_after_fetch.write().unwrap().insert(key.to_vec());
+        }
+        if self.watch.is_some_and(|w| w == key) {
+            println!(
+                "  WATCH #{}: written by the replay (so the reduction drops it)",
+                self.block.load(Ordering::Relaxed)
+            );
+        }
         if let Ok(k) = <[u8; 32]>::try_from(key) {
             let b = self.block.load(Ordering::Relaxed) as u32;
             let mut m = self.resid.write().unwrap();
@@ -210,6 +236,9 @@ fn main() -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
 
+    let flag = |name: &str| -> Option<String> {
+        a.iter().position(|x| x == name).and_then(|i| a.get(i + 1)).cloned()
+    };
     let probe = Arc::new(Probe {
         segment,
         own: WindowStore::new(
@@ -219,6 +248,13 @@ fn main() -> anyhow::Result<()> {
         resid: RwLock::new(HashMap::new()),
         block: AtomicU64::new(0),
         written_then_read: RwLock::new(HashSet::new()),
+        watch: flag("--watch").and_then(|h| {
+            let bytes: Vec<u8> = (0..h.len() / 2)
+                .filter_map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok())
+                .collect();
+            <[u8; 32]>::try_from(bytes.as_slice()).ok()
+        }),
+        rewritten_after_fetch: RwLock::new(HashSet::new()),
         required: RwLock::new(HashMap::new()),
         unserved: AtomicU64::new(0),
     });
@@ -298,7 +334,16 @@ fn main() -> anyhow::Result<()> {
     let resid = probe.resid.read().unwrap();
     let written = resid.len() as u64;
     let read_back = probe.written_then_read.read().unwrap().len() as u64;
+    let rewritten = probe.rewritten_after_fetch.read().unwrap().len() as u64;
     println!("  required       {req_nodes} nodes, {:.1} MB", mb(req_bytes));
+    println!(
+        "  re-emitted     {rewritten} node(s) were fetched from the segment and then written \n\
+         \x20                back ({:.1}% of what was fetched, {:.2}% of writes). Marking a node \n\
+         \x20                loaded from the store as already saved would skip these, and would \n\
+         \x20                keep them in a reduced segment instead of dropping them as derivable.",
+        100.0 * rewritten as f64 / req_nodes.max(1) as f64,
+        100.0 * rewritten as f64 / written.max(1) as f64
+    );
     println!(
         "  written        {written} nodes by the replay, of which {read_back} ({:.1}%) were \
          read back later in the range",
