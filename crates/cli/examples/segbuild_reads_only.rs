@@ -68,7 +68,10 @@ use rustock_execution::hardfork::RskHardforkConfig;
 use rustock_execution::processor::BlockProcessor;
 use rustock_storage::window_store::{WindowConfig, WindowStore};
 use rustock_storage::{BlockStore, RocksDbTrieStore};
-use rustock_trie::{TrieNode, TrieStore};
+#[path = "support/foreign_reads.rs"]
+mod foreign_reads;
+
+use rustock_trie::{TrieNode, TrieStore, TrieKeySlice};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,6 +81,25 @@ const CF_TRIE: &str = "trie_nodes";
 const REROOT_EVERY: u64 = 500;
 /// Emitted nodes per write batch.
 const BATCH_NODES: usize = 4096;
+
+/// How often to walk the *foreign* read set during the build.
+///
+/// The reduction keeps what this replay reads, and rskj reads Bridge storage
+/// cells and precompile accounts that rustock never consults. Left alone, the
+/// reduction therefore deletes exactly the nodes `repair_chunk` had added for
+/// those clients -- which is the bug this sweep exists to prevent, measured
+/// as 17 of 117 chunks failing an rskj replay over nodes the producer never
+/// touched.
+///
+/// Sampling is sound because the sweep is only ever after *imports*. A node
+/// the range writes is not wanted here -- the consumer rebuilds it -- and an
+/// import, by definition, is not written by the range, so it is reachable at
+/// every root in the range until something replaces it. Any one sweep while
+/// it is reachable captures it. Dense sweeping buys only the short-lived
+/// case: an import that becomes reachable and is replaced inside one stride.
+///
+/// Zero disables it, which reproduces the old, broken behaviour.
+const FOREIGN_STRIDE: u64 = 256;
 
 struct Segment {
     name: String,
@@ -200,8 +222,15 @@ fn reduce(
     processor: &BlockProcessor,
     out_set: &Path,
     tmp_root: &Path,
+    foreign_stride: u64,
 ) -> anyhow::Result<Outcome> {
     let t0 = std::time::Instant::now();
+    // Built once per segment: sorted so consecutive descents share their
+    // prefix in the block cache, and shared with repair_chunk so the set a
+    // reduction preserves and the set a repair restores cannot diverge.
+    let foreign_keys = foreign_reads::keys_to_walk_with(&[]);
+    let foreign_slices: Vec<TrieKeySlice> =
+        foreign_keys.iter().map(|k| TrieKeySlice::from_key(k)).collect();
     // One handle for the whole segment: the census needs an iterator and the
     // replay needs a `TrieStore`, and opening the sealed store twice means two
     // read-only handles replaying the same write-ahead logs. Under three
@@ -323,6 +352,15 @@ fn reduce(
         let root_hash = processed.state_root_hash;
         root = processed.new_state_root;
         done += 1;
+
+        // Walk the paths a foreign client reads, so the nodes on them are
+        // emitted as imports rather than silently dropped. First and last
+        // block always, because a consumer seeds at the range's edges.
+        if foreign_stride > 0
+            && (n == seg.start || n == seg.end || (n - seg.start).is_multiple_of(foreign_stride))
+        {
+            foreign_reads::walk_all(&root, &foreign_slices, store.as_ref());
+        }
         if done.is_multiple_of(REROOT_EVERY) {
             if let Some(data) = store.get(root_hash.as_slice()) {
                 root = TrieNode::from_message(&data, store.as_ref());
@@ -364,7 +402,7 @@ fn main() -> anyhow::Result<()> {
     if args.len() < 4 {
         anyhow::bail!(
             "usage: segbuild_reads_only <block-dir> <in-set> <out-set> \
-             [--jobs N] [--stop PATH] [--state PATH] [--only NAME] [--tmp PATH]"
+             [--jobs N] [--stop PATH] [--state PATH] [--only NAME] [--tmp PATH] [--foreign-stride N]"
         );
     }
     let block_dir = PathBuf::from(&args[1]);
@@ -374,6 +412,9 @@ fn main() -> anyhow::Result<()> {
     let stop_file = flag(&args, "--stop").map(PathBuf::from);
     let state_file = flag(&args, "--state").map(PathBuf::from);
     let only = flag(&args, "--only");
+    let foreign_stride: u64 = flag(&args, "--foreign-stride")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(FOREIGN_STRIDE);
     let tmp_root = flag(&args, "--tmp")
         .map(PathBuf::from)
         .or_else(|| std::env::var("TMPDIR").ok().map(PathBuf::from))
@@ -543,6 +584,7 @@ fn main() -> anyhow::Result<()> {
                         &processor,
                         &out_set,
                         &tmp_root,
+                        foreign_stride,
                     ) {
                         Ok(o) => {
                             in_bytes.fetch_add(o.stored_bytes, Ordering::Relaxed);
