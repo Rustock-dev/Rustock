@@ -26,6 +26,7 @@ use revm::precompile::{
     PrecompileSpecId,
 };
 use revm::primitives::hardfork::SpecId;
+use rustock_storage::block_source::BlockSource;
 use rustock_storage::BlockStore;
 use std::sync::Arc;
 
@@ -650,7 +651,7 @@ pub struct RskPrecompileProvider {
     precompiles: Precompiles,
     hardfork_cfg: RskHardforkConfig,
     spec: SpecId,
-    block_store: Option<Arc<BlockStore>>,
+    block_store: Option<Arc<dyn BlockSource>>,
     /// The executing block's parent, where BlockHeader starts looking.
     parent_hash: B256,
     remasc_config: RemascConfig,
@@ -856,7 +857,7 @@ impl RskPrecompileProvider {
     pub fn new(
         precompiles: Precompiles,
         hardfork_cfg: &RskHardforkConfig,
-        block_store: Option<Arc<BlockStore>>,
+        block_store: Option<Arc<dyn BlockSource>>,
         parent_hash: B256,
         remasc_config: RemascConfig,
     ) -> Self {
@@ -1170,7 +1171,7 @@ impl RskPrecompileProvider {
             input,
             gas_limit,
             &self.bridge_config,
-            self.block_store.as_ref(),
+            self.block_store.as_deref(),
             use_v2,
             &self.hardfork_cfg,
             &tx_ctx,

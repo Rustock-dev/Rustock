@@ -56,6 +56,30 @@ pub trait BlockSource: Send + Sync {
 
     /// Every hash at `number`, canonical and otherwise.
     fn hashes_at_height(&self, number: u64) -> Result<Vec<B256>>;
+
+    /// A block's ommers (`Block.getUncleList`), given its header.
+    ///
+    /// Separate from [`Self::uncles`] because a store may keep ommers somewhere
+    /// the body is not: a main-chain block whose body has been pruned still has
+    /// its ommers in cold storage, and a block with no ommers may be kept
+    /// without a body at all. Remasc needs the answer, not the place it came
+    /// from, and this is consensus input -- getting `None` where the chain has
+    /// ommers changes a reward.
+    ///
+    /// The default covers the two cases any source can answer; a store with
+    /// cold storage overrides it.
+    /// Cumulative work at a block, which `getTotalDifficultyForHash` returns.
+    fn total_difficulty(&self, hash: B256) -> Result<Option<alloy_primitives::U256>>;
+
+    fn uncles_of(&self, hash: B256, header: &Header) -> Result<Option<Vec<Header>>> {
+        if let Some(uncles) = self.uncles(hash)? {
+            return Ok(Some(uncles));
+        }
+        if header.uncle_count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(None)
+    }
 }
 
 impl BlockSource for BlockStore {
@@ -85,5 +109,28 @@ impl BlockSource for BlockStore {
 
     fn hashes_at_height(&self, number: u64) -> Result<Vec<B256>> {
         BlockStore::hashes_at_height(self, number)
+    }
+
+    fn total_difficulty(&self, hash: B256) -> Result<Option<alloy_primitives::U256>> {
+        BlockStore::total_difficulty(self, hash)
+    }
+
+    /// The freezer step, which is this store's own business rather than its
+    /// caller's. Logic unchanged from where it used to live in remasc.
+    fn uncles_of(&self, hash: B256, header: &Header) -> Result<Option<Vec<Header>>> {
+        if let Some(uncles) = BlockStore::uncles(self, hash)? {
+            return Ok(Some(uncles));
+        }
+        if header.uncle_count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if BlockStore::canonical_hash(self, header.number)? == Some(hash) {
+            if let Some(freezer) = self.freezer() {
+                if let Some(uncles) = freezer.uncles(header.number)? {
+                    return Ok(Some(uncles));
+                }
+            }
+        }
+        Ok(None)
     }
 }

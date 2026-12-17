@@ -4,6 +4,7 @@
 /// receipt construction, and validation against the block header.
 use alloy_primitives::{Address, Bloom, B256};
 use rustock_core::{Block, Log, Receipt, Transaction, ordered_trie_root, ordered_tx_trie_root};
+use rustock_storage::block_source::BlockSource;
 use rustock_storage::BlockStore;
 use rustock_trie::{TrieNode, TrieStore};
 use std::sync::Arc;
@@ -135,7 +136,16 @@ fn next_cumulative_gas(
 pub struct BlockProcessor {
     executor: RskExecutor,
     hardfork_cfg: RskHardforkConfig,
-    block_store: Arc<BlockStore>,
+    block_store: Arc<dyn BlockSource>,
+    /// The same store again, when it is one that can be written to.
+    ///
+    /// Reading the chain and committing to it are different jobs. A replay
+    /// only reads, and may be reading something that cannot be written at all
+    /// -- a foreign database behind `BlockSource`. Committing a block needs
+    /// the real store, so it is held separately and is absent for a replay,
+    /// rather than giving `BlockSource` write methods that most sources would
+    /// have to refuse.
+    writable: Option<Arc<rustock_storage::BlockStore>>,
     /// RSKIP110 fork-detection validation reads 449 ancestor headers per
     /// block. Correct, but costly during a bulk replay, so it is opt-in.
     validate_fork_detection_data: bool,
@@ -158,7 +168,7 @@ pub struct BlockProcessor {
 /// Ancestry lookups backed by the block store, for the uncle and
 /// fork-detection rules.
 struct StoreAncestry<'a> {
-    store: &'a BlockStore,
+    store: &'a dyn BlockSource,
 }
 
 impl rustock_core::validation::uncles::AncestorSource for StoreAncestry<'_> {
@@ -193,9 +203,27 @@ impl rustock_core::validation::fork_detection::MainchainView for StoreAncestry<'
 }
 
 impl BlockProcessor {
+    /// A processor over the node's own store, which it may also commit to.
     pub fn new(
         hardfork_cfg: RskHardforkConfig,
-        block_store: Arc<BlockStore>,
+        block_store: Arc<rustock_storage::BlockStore>,
+    ) -> Self {
+        let source: Arc<dyn BlockSource> = block_store.clone();
+        Self::build(hardfork_cfg, source, Some(block_store))
+    }
+
+    /// A processor over anything that can answer reads, which cannot commit.
+    pub fn new_read_only(
+        hardfork_cfg: RskHardforkConfig,
+        block_store: Arc<dyn BlockSource>,
+    ) -> Self {
+        Self::build(hardfork_cfg, block_store, None)
+    }
+
+    fn build(
+        hardfork_cfg: RskHardforkConfig,
+        block_store: Arc<dyn BlockSource>,
+        writable: Option<Arc<rustock_storage::BlockStore>>,
     ) -> Self {
         let executor = RskExecutor::new(hardfork_cfg.clone(), block_store.clone());
         let chain_config = Arc::new(match hardfork_cfg.chain_id {
@@ -207,6 +235,7 @@ impl BlockProcessor {
             executor,
             hardfork_cfg,
             block_store,
+            writable,
             validate_fork_detection_data: false,
             sender_cache: None,
             chain_config,
@@ -606,7 +635,7 @@ impl BlockProcessor {
     /// `ConsensusValidationMainchainView` for the fork-detection case because
     /// it needs 449 headers per block; this is the straightforward version.
     fn ancestry(&self) -> StoreAncestry<'_> {
-        StoreAncestry { store: &self.block_store }
+        StoreAncestry { store: self.block_store.as_ref() }
     }
 
     /// Has **this node** already executed this exact block, so that its result
@@ -1285,7 +1314,10 @@ impl BlockProcessor {
         // unreachable by the key callers have -- and a store that holds the
         // first write and not the second is exactly that state. Committing
         // them together means it cannot arise, from a crash or otherwise.
-        self.block_store
+        self.writable
+            .as_ref()
+            .ok_or_else(|| ProcessError::Storage(anyhow::anyhow!(
+                "this processor was built read-only; it has no store to write to")))?
             .commit_executed_block(block.hash(), receipts, &block.transactions)
             .map_err(ProcessError::Storage)
     }
@@ -1307,7 +1339,10 @@ impl BlockProcessor {
         // exactly what made the transaction index useless until it was written
         // here too. Most blocks emit no Bridge log, so this walks logs already
         // in memory and writes nothing.
-        self.block_store
+        self.writable
+            .as_ref()
+            .ok_or_else(|| ProcessError::Storage(anyhow::anyhow!(
+                "this processor was built read-only; it has no store to write to")))?
             .index_bridge_events(
                 block.header.number,
                 receipts,
@@ -1327,7 +1362,10 @@ impl BlockProcessor {
         number: u64,
         receipts: &[Receipt],
     ) -> Result<(), ProcessError> {
-        self.block_store
+        self.writable
+            .as_ref()
+            .ok_or_else(|| ProcessError::Storage(anyhow::anyhow!(
+                "this processor was built read-only; it has no store to write to")))?
             .remove_bridge_events(number, receipts, crate::precompiles::BRIDGE_ADDR)
             .map_err(ProcessError::Storage)?;
         Ok(())

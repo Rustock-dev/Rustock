@@ -42,6 +42,7 @@ use anyhow::{bail, Context, Result};
 use rustock_core::Block;
 use rustock_storage::segbuild_boundaries::SegmentBoundaries;
 use rustock_storage::window_store::{WindowConfig, WindowStore};
+use rustock_storage::block_source::BlockSource;
 use rustock_storage::BlockStore;
 use rustock_trie::{TrieNode, TrieStore};
 use std::path::{Path, PathBuf};
@@ -263,7 +264,7 @@ fn parse_index(name: &str) -> Option<u64> {
 /// must *not* carry is the legacy event store: re-executing a block that has
 /// already been recorded would record its peg events twice.
 pub fn build_range(
-    blocks: Arc<BlockStore>,
+    blocks: Arc<dyn BlockSource>,
     source: Arc<dyn TrieStore>,
     processor: &BlockProcessor,
     config: &BuildConfig,
@@ -533,7 +534,7 @@ pub enum Tick {
 /// 700 MB x 2 tables, with a fourth *slower* than three.
 pub struct SegmentBuilder {
     boundaries: Arc<SegmentBoundaries>,
-    blocks: Arc<BlockStore>,
+    blocks: Arc<dyn BlockSource>,
     source: Arc<dyn TrieStore>,
     /// Built once and shared across builds. See [`build_range`] for what it
     /// must and must not be configured with.
@@ -551,7 +552,7 @@ pub struct SegmentBuilder {
 impl SegmentBuilder {
     pub fn new(
         boundaries: Arc<SegmentBoundaries>,
-        blocks: Arc<BlockStore>,
+        blocks: Arc<dyn BlockSource>,
         source: Arc<dyn TrieStore>,
         processor: Arc<BlockProcessor>,
         collected_below: Option<CollectedBelow>,

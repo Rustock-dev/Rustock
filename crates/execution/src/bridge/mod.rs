@@ -10,6 +10,7 @@
 //! This module implements the consensus-critical subset (32 transaction-callable
 //! methods). Local-call-only getters are deferred to RPC support.
 
+use rustock_storage::block_source::BlockSource;
 pub mod btc_block_cache;
 #[cfg(test)]
 mod btc_block_cache_readpath_tests;
@@ -575,7 +576,7 @@ pub fn execute_bridge<CTX: crate::RskContextTr>(
     input: &[u8],
     gas_limit: u64,
     config: &BridgeConstants,
-    block_store: Option<&Arc<BlockStore>>,
+    block_store: Option<&dyn BlockSource>,
     use_v2: bool,
     hardfork_cfg: &RskHardforkConfig,
     tx_ctx: &BridgeTxContext,
@@ -901,7 +902,7 @@ fn execute_method<CTX: crate::RskContextTr>(
     args: &[u8],
     gas_cost: u64,
     config: &BridgeConstants,
-    _block_store: Option<&Arc<BlockStore>>,
+    _block_store: Option<&dyn BlockSource>,
     use_v2: bool,
     hardfork_cfg: &RskHardforkConfig,
     tx_ctx: &BridgeTxContext,
