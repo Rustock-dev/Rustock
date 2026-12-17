@@ -103,6 +103,24 @@ impl WriteWindow {
 
     fn put(&mut self, block: u64, key: &[u8], value: &[u8]) {
         let Ok(k) = <[u8; 32]>::try_from(key) else { return };
+        // Residency is measured from **creation**, not from the last write.
+        //
+        // A node's key is the hash of its content, so rewriting one stores
+        // identical bytes and carries no new information. Refreshing its
+        // block number anyway was the bug: it measured how long the node had
+        // to survive *for a client that rewrites it*, and rustock rewrites a
+        // loaded node on every save of a subtree containing it. A client that
+        // does not -- rskj, or rustock once loaded nodes are marked saved --
+        // must carry the node all the way from when it was first written, and
+        // that span is longer. Keeping the first block measures the longer
+        // span, so the listing covers both.
+        //
+        // After eviction the node is genuinely absent, so a later write is a
+        // new creation and starts a new span. That is what the early return
+        // below does *not* suppress.
+        if self.live.contains_key(&k) {
+            return;
+        }
         self.live.insert(k, (block, value.to_vec().into_boxed_slice()));
         if let Some((_, back)) = self.by_block.back_mut() {
             back.push(k);
