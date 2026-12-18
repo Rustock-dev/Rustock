@@ -11,7 +11,6 @@ use revm::{ExecuteEvm, MainBuilder, MainContext};
 use sha3::Digest as _;
 use rustock_core::Header;
 use rustock_storage::block_source::BlockSource;
-use rustock_storage::BlockStore;
 use rustock_trie::{TrieNode, TrieStore};
 use std::sync::Arc;
 use tracing::debug;
@@ -2995,6 +2994,8 @@ fn make_cfg_env(spec_id: SpecId, chain_id: u64, eip3541_active: bool) -> CfgEnv 
 
 #[cfg(test)]
 mod tests {
+    use rustock_storage::BlockStore;
+    use std::sync::Arc;
     use super::*;
     use alloy_primitives::{Bloom, Bytes, B256, U256};
     use rustock_trie::{MemoryTrieStore, TrieKeySlice, account_key, AccountState};

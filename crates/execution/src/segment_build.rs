@@ -43,7 +43,6 @@ use rustock_core::Block;
 use rustock_storage::segbuild_boundaries::SegmentBoundaries;
 use rustock_storage::window_store::{WindowConfig, WindowStore};
 use rustock_storage::block_source::BlockSource;
-use rustock_storage::BlockStore;
 use rustock_trie::{TrieNode, TrieStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

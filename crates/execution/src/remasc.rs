@@ -9,8 +9,6 @@ use alloy_primitives::{Address, U256};
 use revm::context_interface::JournalTr;
 use revm::precompile::PrecompileError;
 use rustock_storage::block_source::BlockSource;
-use rustock_storage::BlockStore;
-use std::sync::Arc;
 
 use alloy_primitives::B256;
 use rustock_core::Header;

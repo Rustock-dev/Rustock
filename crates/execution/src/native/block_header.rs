@@ -4,7 +4,6 @@
 use rustock_storage::block_source::BlockSource;
 use alloy_primitives::{Bytes, B256, U256};
 use rustock_core::Header;
-use rustock_storage::BlockStore;
 
 use super::{Failure, NativeContract};
 use crate::abi::{encode_bytes, Args, Int};
@@ -339,6 +338,7 @@ fn shortest_bytes(value: U256) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use rustock_storage::BlockStore;
     use super::*;
     use crate::native::{call, Outcome};
     use alloy_primitives::{Address, Bloom};

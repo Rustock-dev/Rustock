@@ -5,7 +5,6 @@
 use alloy_primitives::{Address, Bloom, B256};
 use rustock_core::{Block, Log, Receipt, Transaction, ordered_trie_root, ordered_tx_trie_root};
 use rustock_storage::block_source::BlockSource;
-use rustock_storage::BlockStore;
 use rustock_trie::{TrieNode, TrieStore};
 use std::sync::Arc;
 use tracing::debug;
@@ -1547,6 +1546,8 @@ fn accrue_log_bloom(bloom: &mut Bloom, log: &Log) {
 
 #[cfg(test)]
 mod tests {
+    use rustock_storage::BlockStore;
+    use std::sync::Arc;
     use super::*;
     use alloy_primitives::{Bytes, U256};
     use k256::ecdsa::SigningKey;

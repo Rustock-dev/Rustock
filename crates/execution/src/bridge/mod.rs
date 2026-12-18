@@ -41,9 +41,7 @@ pub mod vote;
 use alloy_primitives::{Bytes, U256};
 use revm::context_interface::ContextTr;
 use revm::precompile::{PrecompileError, PrecompileOutput};
-use rustock_storage::BlockStore;
 use sha3::{Digest, Keccak256};
-use std::sync::Arc;
 
 use constants::BridgeConstants;
 use crate::hardfork::RskHardforkConfig;

@@ -27,7 +27,6 @@ use revm::precompile::{
 };
 use revm::primitives::hardfork::SpecId;
 use rustock_storage::block_source::BlockSource;
-use rustock_storage::BlockStore;
 use std::sync::Arc;
 
 use crate::bridge::constants::BridgeConstants;

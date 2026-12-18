@@ -14,7 +14,6 @@ use rustock_trie::{
     AccountState,
 };
 use rustock_storage::block_source::BlockSource;
-use rustock_storage::BlockStore;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -255,6 +254,8 @@ impl DatabaseRef for RskDatabase {
 
 #[cfg(test)]
 mod tests {
+    use rustock_storage::BlockStore;
+    use std::sync::Arc;
     use super::*;
     use rustock_trie::{MemoryTrieStore, TrieNode, TrieKeySlice};
 
