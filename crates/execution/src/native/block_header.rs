@@ -1,9 +1,9 @@
 //! BlockHeader (0x01000010, RSKIP119): rskj's `co.rsk.pcc.blockheader`, which
 //! answers questions about the executing block's ancestors.
 
+use rustock_storage::block_source::BlockSource;
 use alloy_primitives::{Bytes, B256, U256};
 use rustock_core::Header;
-use rustock_storage::BlockStore;
 
 use super::{Failure, NativeContract};
 use crate::abi::{encode_bytes, Args, Int};
@@ -17,7 +17,7 @@ const RSK_TAG: &[u8] = b"RSKBLOCK:";
 
 /// The contract, reading the chain the executing block extends.
 pub(crate) struct BlockHeader<'a> {
-    pub(crate) blocks: &'a BlockStore,
+    pub(crate) blocks: &'a dyn BlockSource,
     /// The executing block's parent, where rskj starts looking
     /// (`getBlockAtDepthStartingAt`).
     pub(crate) parent: B256,
@@ -210,17 +210,12 @@ impl BlockHeader<'_> {
         if header.uncle_count == 0 {
             return Ok(Vec::new());
         }
-        if let Some(uncles) = self.blocks.uncles(hash).map_err(fatal)? {
-            return Ok(uncles);
-        }
-        if self.canonical(header.number)? == Some(hash) {
-            if let Some(freezer) = self.blocks.freezer() {
-                if let Some(uncles) = freezer.uncles(header.number).map_err(fatal)? {
-                    return Ok(uncles);
-                }
-            }
-        }
-        Err(missing(format!("uncles for block #{}", header.number)))
+        // Body first, then cold storage for a pruned main-chain block. Which
+        // of those answered is the store's business, not this precompile's.
+        self.blocks
+            .uncles_of(hash, header)
+            .map_err(fatal)?
+            .ok_or_else(|| missing(format!("uncles for block #{}", header.number)))
     }
 
     /// The method's `internalExecute` on the block it names. `None` is rskj's
@@ -343,6 +338,7 @@ fn shortest_bytes(value: U256) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use rustock_storage::BlockStore;
     use super::*;
     use crate::native::{call, Outcome};
     use alloy_primitives::{Address, Bloom};
@@ -401,7 +397,7 @@ mod tests {
     }
 
     /// The contract as block `number` of the chain sees it.
-    fn at<'a>(blocks: &'a BlockStore, hashes: &[B256], number: usize) -> BlockHeader<'a> {
+    fn at<'a>(blocks: &'a dyn BlockSource, hashes: &[B256], number: usize) -> BlockHeader<'a> {
         let parent = number
             .checked_sub(1)
             .map_or(B256::ZERO, |parent| hashes[parent]);

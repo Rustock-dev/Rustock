@@ -8,8 +8,7 @@
 use alloy_primitives::{Address, U256};
 use revm::context_interface::JournalTr;
 use revm::precompile::PrecompileError;
-use rustock_storage::BlockStore;
-use std::sync::Arc;
+use rustock_storage::block_source::BlockSource;
 
 use alloy_primitives::B256;
 use rustock_core::Header;
@@ -297,7 +296,7 @@ struct Lineage {
 /// (`getSiblingsFromBlockByHash`); the parent of the last is the processing
 /// block. Every one of them is the executing block's own ancestor, so a block
 /// on a fork reads its fork, not the main chain's blocks at those heights.
-fn lineage(store: &BlockStore, parent: B256, maturity: u64) -> Result<Lineage, PrecompileError> {
+fn lineage(store: &dyn BlockSource, parent: B256, maturity: u64) -> Result<Lineage, PrecompileError> {
     // rskj's depth is a `long`: below 0, which no network's maturity gives,
     // its walk starts at the parent itself, as at 0.
     let depth = maturity.saturating_sub(1 + UNCLE_GENERATION_LIMIT);
@@ -320,7 +319,7 @@ fn lineage(store: &BlockStore, parent: B256, maturity: u64) -> Result<Lineage, P
 /// `depth` below `start`, found up its parents until one is the main chain's
 /// at its height, whose index then names the rest.
 fn block_at_depth(
-    store: &BlockStore,
+    store: &dyn BlockSource,
     start: B256,
     depth: u64,
 ) -> Result<(B256, Header), PrecompileError> {
@@ -351,7 +350,7 @@ fn block_at_depth(
 }
 
 /// The header stored under `hash`.
-fn stored_header(store: &BlockStore, hash: B256) -> Result<Header, PrecompileError> {
+fn stored_header(store: &dyn BlockSource, hash: B256) -> Result<Header, PrecompileError> {
     store
         .header(hash)
         .map_err(store_failed)?
@@ -362,24 +361,16 @@ fn stored_header(store: &BlockStore, hash: B256) -> Result<Header, PrecompileErr
 /// the body of a main-chain block is pruned. A block with no uncles may be
 /// kept without its body.
 fn uncles_of(
-    store: &BlockStore,
+    store: &dyn BlockSource,
     hash: B256,
     header: &Header,
 ) -> Result<Vec<Header>, PrecompileError> {
-    if let Some(uncles) = store.uncles(hash).map_err(store_failed)? {
-        return Ok(uncles);
-    }
-    if header.uncle_count == 0 {
-        return Ok(Vec::new());
-    }
-    if store.canonical_hash(header.number).map_err(store_failed)? == Some(hash) {
-        if let Some(freezer) = store.freezer() {
-            if let Some(uncles) = freezer.uncles(header.number).map_err(store_failed)? {
-                return Ok(uncles);
-            }
-        }
-    }
-    Err(missing(format!("uncles of block #{}", header.number)))
+    // The body's, or cold storage's once a main-chain block's body is pruned.
+    // Which of those it is belongs to the store, not here.
+    store
+        .uncles_of(hash, header)
+        .map_err(store_failed)?
+        .ok_or_else(|| missing(format!("uncles of block #{}", header.number)))
 }
 
 /// The processing block's siblings, numbered `candidate`, among the
@@ -699,7 +690,7 @@ pub fn process_miners_fees<CTX: crate::RskContextTr>(
     config: &RemascConfig,
     bridge_config: &crate::bridge::constants::BridgeConstants,
     hardfork_cfg: &RskHardforkConfig,
-    block_store: Option<&Arc<BlockStore>>,
+    block_store: Option<&dyn BlockSource>,
     executing: &Header,
 ) -> Result<(), PrecompileError> {
     let current_number = executing.number;

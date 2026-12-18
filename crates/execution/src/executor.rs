@@ -10,7 +10,7 @@ use revm::primitives::hardfork::SpecId;
 use revm::{ExecuteEvm, MainBuilder, MainContext};
 use sha3::Digest as _;
 use rustock_core::Header;
-use rustock_storage::BlockStore;
+use rustock_storage::block_source::BlockSource;
 use rustock_trie::{TrieNode, TrieStore};
 use std::sync::Arc;
 use tracing::debug;
@@ -251,7 +251,7 @@ fn merge_reported_state(into: &mut revm::state::EvmState, from: revm::state::Evm
 /// Executes RSK blocks and transactions using revm.
 pub struct RskExecutor {
     hardfork_cfg: RskHardforkConfig,
-    block_store: Arc<BlockStore>,
+    block_store: Arc<dyn BlockSource>,
     remasc_config: crate::remasc::RemascConfig,
     bridge_constants: crate::bridge::constants::BridgeConstants,
     /// RSK addresses allowed to send free bridge txs (genesis federation +
@@ -328,7 +328,7 @@ impl RskExecutor {
         self.btc_block_cache.as_ref()
     }
 
-    pub fn new(hardfork_cfg: RskHardforkConfig, block_store: Arc<BlockStore>) -> Self {
+    pub fn new(hardfork_cfg: RskHardforkConfig, block_store: Arc<dyn BlockSource>) -> Self {
         // Selected by chain, like the bridge constants below. rskj's
         // remasc.json differs per network in ways that change state: testnet's
         // maturity is 50 against mainnet's 4000, and its rskLabsAddress is
@@ -1844,7 +1844,7 @@ impl RskExecutor {
                     &self.remasc_config,
                     &self.bridge_constants,
                     &self.hardfork_cfg,
-                    Some(&self.block_store),
+                    Some(self.block_store.as_ref()),
                     header,
                 )
                 .map_err(|e| {
@@ -2208,7 +2208,7 @@ impl RskExecutor {
                                 tx.input.as_ref(),
                                 u64::MAX, // cost already accounted above
                                 &self.bridge_constants,
-                                Some(&self.block_store),
+                                Some(self.block_store.as_ref()),
                                 use_v2,
                                 &self.hardfork_cfg,
                                 &tx_ctx,
@@ -2994,6 +2994,8 @@ fn make_cfg_env(spec_id: SpecId, chain_id: u64, eip3541_active: bool) -> CfgEnv 
 
 #[cfg(test)]
 mod tests {
+    use rustock_storage::BlockStore;
+    use std::sync::Arc;
     use super::*;
     use alloy_primitives::{Bloom, Bytes, B256, U256};
     use rustock_trie::{MemoryTrieStore, TrieKeySlice, account_key, AccountState};

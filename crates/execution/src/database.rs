@@ -13,7 +13,7 @@ use rustock_trie::{
     account_key, code_key, storage_key, storage_prefix_key,
     AccountState,
 };
-use rustock_storage::BlockStore;
+use rustock_storage::block_source::BlockSource;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ impl DBErrorMarker for RskDbError {}
 pub struct RskDatabase {
     root: TrieNode,
     store: Arc<dyn TrieStore>,
-    block_store: Arc<BlockStore>,
+    block_store: Arc<dyn BlockSource>,
     /// Cache of code by hash, populated during `basic_ref` calls.
     /// Uses `RefCell` because `DatabaseRef` methods take `&self`.
     code_cache: RefCell<HashMap<B256, Bytecode>>,
@@ -59,7 +59,7 @@ impl RskDatabase {
     pub fn new(
         root: TrieNode,
         store: Arc<dyn TrieStore>,
-        block_store: Arc<BlockStore>,
+        block_store: Arc<dyn BlockSource>,
     ) -> Self {
         Self {
             root,
@@ -254,6 +254,8 @@ impl DatabaseRef for RskDatabase {
 
 #[cfg(test)]
 mod tests {
+    use rustock_storage::BlockStore;
+    use std::sync::Arc;
     use super::*;
     use rustock_trie::{MemoryTrieStore, TrieNode, TrieKeySlice};
 
