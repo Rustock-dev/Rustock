@@ -26,10 +26,19 @@
 //! the window rather than by its stale pin.
 //!
 //! Usage: replay_llw <block-dir> <r-set> <llw-set> <segment-name> [--n 500]
+//!            [--reroot N] [--rskj-index FILE]
+//!
+//! With `--rskj-index`, `<block-dir>` is read as **rskj's** `blocks` database
+//! rather than a rustock one, and that file is the height-to-hash index rskj
+//! exported beside it. The point is to replay against a chain that is already
+//! on disk instead of converting one: the blocks themselves are the same
+//! bytes, and only the way a height finds its hash differs.
 
 use rustock_core::Block;
 use rustock_execution::hardfork::RskHardforkConfig;
 use rustock_execution::processor::BlockProcessor;
+use rustock_storage::block_source::BlockSource;
+use rustock_storage::rskj_block_source::RskjBlockSource;
 use rustock_storage::{BlockStore, RocksDbTrieStore};
 use rustock_trie::{TrieNode, TrieStore};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -176,7 +185,21 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(parts.len() == 3, "{name} is not a NNN-start-end segment name");
     let (start, end): (u64, u64) = (parts[1].parse()?, parts[2].parse()?);
 
-    let blocks = Arc::new(BlockStore::open_read_only(&a[1])?);
+    let rskj_index = a
+        .iter()
+        .position(|x| x == "--rskj-index")
+        .and_then(|i| a.get(i + 1))
+        .cloned();
+    let blocks: Arc<dyn BlockSource> = match &rskj_index {
+        Some(index) => {
+            println!("blocks    rskj at {} with index {index}", a[1]);
+            Arc::new(RskjBlockSource::open(
+                std::path::Path::new(&a[1]),
+                std::path::Path::new(index),
+            )?)
+        }
+        None => Arc::new(BlockStore::open_read_only(&a[1])?),
+    };
     let r = RocksDbTrieStore::open_read_only(std::path::Path::new(&a[2]).join(&name).join("sealed"))
         .map_err(|e| anyhow::anyhow!("opening the reduced segment: {e}"))?;
 
@@ -219,7 +242,7 @@ fn main() -> anyhow::Result<()> {
         first_miss: Mutex::new(None),
     });
     let trie: Arc<dyn TrieStore> = store.clone();
-    let processor = BlockProcessor::new(RskHardforkConfig::mainnet(), blocks.clone());
+    let processor = BlockProcessor::new_read_only(RskHardforkConfig::mainnet(), blocks.clone());
 
     let first_hash = blocks.canonical_hash(start)?.context_msg("no canonical block at start")?;
     let header = blocks.header(first_hash)?.context_msg("no header at start")?;
