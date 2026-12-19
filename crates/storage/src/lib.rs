@@ -1,4 +1,5 @@
 pub mod block_source;
+pub mod rskj_block_source;
 pub mod rskj_trie_store;
 pub mod segment_reader;
 pub mod trie_store;
