@@ -27,6 +27,7 @@ same as one that never had them.
 | `evm_revert(id)` | → bool | put the head back to that height |
 | `evm_reset()` | → bool | back to genesis, forget every snapshot and the clock |
 | `evm_mine()` | → bool | mine one block now |
+| `evm_mineWithUncles(n?)` | → `{number, hash, siblings}` | mine `n` uncles (1 by default, at most 10) and the block that names them |
 | `evm_increaseTime(s)` | → offset | move the clock future blocks will carry |
 | `evm_startMining()` / `evm_stopMining()` | → bool | accepted; see below |
 
@@ -72,6 +73,20 @@ and gives up with an error rather than spinning — which is also why this canno
 be turned against a real chain's difficulty.
 
 `evm_mine` needs the node started with `--mine`, and says so if it was not.
+
+### Uncles on demand
+
+A chain mined by one node never loses a race, so it never holds a block that
+could be an uncle, and a client's uncle handling has nothing to run against.
+`evm_mineWithUncles(n)` makes some: it mines `n` siblings of the best block
+(blocks on the best block's parent, empty, each paid to a miner of its own,
+`0xec1e…01`, `0xec1e…02`, …), which tie the best block and are stored beside the
+chain, and then one ordinary block on the best block. That block takes its
+uncles from the store as every mined block does, so it names the siblings, and
+any other side block still within the generation limit.
+
+It is not an rskj method. Like `evm_mine` it needs `--mine`, and the best block
+must not be genesis.
 
 `evm_startMining` and `evm_stopMining` are accepted and do nothing. rskj starts
 and stops a background miner thread; this node mines only when asked, so there

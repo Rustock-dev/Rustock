@@ -803,6 +803,52 @@ impl MinerServer {
         Ok(work)
     }
 
+    /// Work for a sibling of the best block: a block on the best block's
+    /// parent, paid to `beneficiary`, with no transactions. Solved and
+    /// submitted, it is stored beside the chain (it ties the best block, and
+    /// the selection rule keeps the block held first), which makes it an
+    /// uncle the next block mined on the chain names.
+    ///
+    /// A development chain's `evm_mineWithUncles` only: nothing on a real
+    /// network mines against its own best block. The work is cached, so a
+    /// solution is answered as any other, and the work on offer is left as
+    /// it was.
+    pub fn build_sibling_work(
+        &self,
+        beneficiary: alloy_primitives::Address,
+    ) -> Result<MinerWork, SubmitError> {
+        let mainchain = self
+            .chain
+            .mainchain(crate::mining::fork_detection::REQUIRED_MAINCHAIN_BLOCKS + 1)
+            .map_err(SubmitError::Storage)?;
+        // The best block is mainchain[0]; its sibling builds on mainchain[1].
+        // Genesis has no parent, and so no sibling.
+        if mainchain.len() < 2 {
+            return Err(SubmitError::Storage(
+                "the best block is genesis, which has no sibling to mine".into(),
+            ));
+        }
+        let template = self.builder.build_for(
+            &mainchain[1..],
+            Vec::new(),
+            &crate::mining::template::NoPendingTransactions,
+            beneficiary,
+        )?;
+        let work = MinerWork {
+            block_hash_for_merged_mining: template.hash_for_merged_mining,
+            target: template.target,
+            fees_paid_to_miner: template.fees_paid_to_miner,
+            notify: false,
+            parent_block_hash: template.parent_hash(),
+        };
+        let mut state = self.state.lock().expect("miner state lock");
+        state.cache.push_back(template);
+        while state.cache.len() > self.builder.mining_config().work_cache_size {
+            state.cache.pop_front();
+        }
+        Ok(work)
+    }
+
     /// rskj `MinerServerImpl.getNotify`: a new parent always warrants a push;
     /// otherwise only a meaningfully richer block does, so that a pool is not
     /// woken for every transaction that trickles in.

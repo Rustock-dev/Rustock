@@ -4249,3 +4249,83 @@ mod own_block_rules {
         assert_eq!(fx.store.head().unwrap(), Some(fx.parent.hash()));
     }
 }
+
+// ── evm_mineWithUncles ────────────────────────────────────────────────
+
+/// A development chain mined by one node never holds a losing block, so
+/// `mine_with_uncles` mines its own: siblings of the best block, stored
+/// beside the chain, then a block on the best block that names every one of
+/// them as an uncle.
+#[test]
+fn mine_with_uncles_mines_siblings_and_the_block_that_names_them() {
+    let fx = fixture(20);
+    // The fixture's own blocks are written by hand, at a difficulty the
+    // difficulty rule would not give them; a sibling the rule builds would
+    // outweigh such a block and take the head. On a chain the node mined the
+    // best block is built by the same rule, earlier, and a sibling never
+    // outweighs it: mine one first, as a development chain would have.
+    dev::mine_one(&fx.server, 1 << 18).unwrap();
+    let best_before = fx.store.head().unwrap().unwrap();
+
+    let mined = dev::mine_with_uncles(&fx.server, 2, 1 << 18).unwrap();
+
+    assert_eq!(mined.siblings.len(), 2);
+    assert_ne!(
+        mined.siblings[0], mined.siblings[1],
+        "siblings must be distinct blocks"
+    );
+    let best_header = fx.store.header(best_before).unwrap().unwrap();
+    for (i, hash) in mined.siblings.iter().enumerate() {
+        let sibling = fx.store.header(*hash).unwrap().expect("sibling is stored");
+        assert_eq!(
+            sibling.parent_hash, best_header.parent_hash,
+            "a sibling of the best block"
+        );
+        assert_eq!(sibling.beneficiary, dev::sibling_beneficiary(i as u8));
+        assert_ne!(
+            fx.store.canonical_hash(sibling.number).unwrap(),
+            Some(*hash),
+            "beside the chain"
+        );
+    }
+
+    assert_eq!(
+        mined.block.block_imported_result,
+        ImportResult::ImportedBest
+    );
+    let block = fx
+        .store
+        .block(mined.block.block_hash)
+        .unwrap()
+        .expect("block is stored");
+    assert_eq!(
+        block.header.parent_hash, best_before,
+        "built on the old best block"
+    );
+    // Compared whole rather than by hash: a header read back carries its
+    // RSKIP92 flag, one built here reads it from the process-wide activation
+    // heights, which a unit test leaves at mainnet's, so the two can hash
+    // apart although they are the same header.
+    assert_eq!(block.ommers.len(), 2);
+    for s in &mined.siblings {
+        let sibling = fx.store.header(*s).unwrap().unwrap();
+        assert!(
+            block.ommers.contains(&sibling),
+            "sibling {s} not named as an uncle"
+        );
+    }
+}
+
+/// Zero uncles, or more than a block may carry, is refused before any work.
+#[test]
+fn mine_with_uncles_refuses_a_count_out_of_range() {
+    let fx = fixture(20);
+    let head = fx.store.head().unwrap();
+    for bad in [0, crate::mining::UNCLE_LIST_LIMIT + 1] {
+        assert!(matches!(
+            dev::mine_with_uncles(&fx.server, bad, 1 << 18),
+            Err(dev::MineError::Uncles(_))
+        ));
+    }
+    assert_eq!(fx.store.head().unwrap(), head, "nothing was mined");
+}

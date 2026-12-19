@@ -217,6 +217,26 @@ impl BlockTemplateBuilder {
         ommers: Vec<Header>,
         pending: &dyn PendingTransactionSource,
     ) -> Result<BlockTemplate, TemplateError> {
+        self.build_for(
+            mainchain,
+            ommers,
+            pending,
+            self.mining_config.coinbase_address,
+        )
+    }
+
+    /// [`Self::build`], paying the block to `beneficiary` rather than the
+    /// configured coinbase. Two blocks built on the same parent at the same
+    /// moment are otherwise the same block; a development chain's
+    /// `evm_mineWithUncles` tells its siblings apart this way, as blocks of
+    /// different miners are told apart on a real network.
+    pub fn build_for(
+        &self,
+        mainchain: &[Header],
+        ommers: Vec<Header>,
+        pending: &dyn PendingTransactionSource,
+        beneficiary: Address,
+    ) -> Result<BlockTemplate, TemplateError> {
         let parent = &mainchain[0];
         // First, as rskj's `BlockToMineBuilder` works it out before executing
         // anything: on a chain whose uncle counts sum below zero, no block is
@@ -289,7 +309,7 @@ impl BlockTemplateBuilder {
         let mut header = Header {
             parent_hash: parent.hash(),
             ommers_hash: compute_ommers_hash(&ommers),
-            beneficiary: self.mining_config.coinbase_address,
+            beneficiary,
             // Placeholders: execute_block does not check them, and they are
             // written back from the result below.
             state_root: B256::ZERO,

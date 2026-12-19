@@ -7160,7 +7160,7 @@ async fn the_evm_namespace_is_off_by_default() {
     let (state, _tmp) = setup_state();
     assert!(state.snapshots.is_none());
     for method in [
-        "evm_snapshot", "evm_revert", "evm_reset", "evm_mine",
+        "evm_snapshot", "evm_revert", "evm_reset", "evm_mine", "evm_mineWithUncles",
         "evm_increaseTime", "evm_startMining", "evm_stopMining",
     ] {
         let resp = dispatch_for_test(&state, make_request(method, json!(["0x1"]))).await;
