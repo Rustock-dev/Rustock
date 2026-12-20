@@ -48,6 +48,13 @@ pub enum RskNetworkUpgrade {
     /// Testnet-only on mainnet config (height -1 in rskj main.conf).
     Reed810,
     Vetiver900,
+    /// rskj `cardamom1000`: RSKIP378, RSKIP455, RSKIP559, RSKIP643 and
+    /// RSKIP692. Unscheduled on mainnet and testnet (`-1` in rskj's
+    /// `main.conf` and `testnet.conf`), block 0 on its regtest.
+    ///
+    /// rskj reached this name by renaming: `tbd1000` held RSKIP559 while the
+    /// fork was unnamed, and upstream now has no `tbd1000` at all.
+    Cardamom1000,
 }
 
 pub const RSK_MAINNET_CHAIN_ID: u64 = 30;
@@ -127,7 +134,10 @@ impl ConsensusRule {
 impl RskNetworkUpgrade {
     /// The upgrades of rskj's `hardforkActivationHeights` that are rungs of
     /// this ladder, in their order.
-    const SCHEDULED: [Self; 13] = [
+    /// `pub(crate)` so that fixtures build their ladders from the one list
+    /// rather than a copy: a hardcoded copy silently keeps the newest rung on
+    /// when a test asks for a chain that ends below it.
+    pub(crate) const SCHEDULED: [Self; 14] = [
         Self::Orchid,
         Self::Wasabi100,
         Self::TwoToThree,
@@ -141,6 +151,7 @@ impl RskNetworkUpgrade {
         Self::Reed800,
         Self::Reed810,
         Self::Vetiver900,
+        Self::Cardamom1000,
     ];
 
     /// The upgrade rskj calls `name` in `hardforkActivationHeights`, for the
@@ -162,6 +173,7 @@ impl RskNetworkUpgrade {
             "reed800" => Self::Reed800,
             "reed810" => Self::Reed810,
             "vetiver900" => Self::Vetiver900,
+            "cardamom1000" => Self::Cardamom1000,
             _ => return None,
         })
     }
@@ -183,6 +195,7 @@ impl RskNetworkUpgrade {
             Self::Reed800 => "reed800",
             Self::Reed810 => "reed810",
             Self::Vetiver900 => "vetiver900",
+            Self::Cardamom1000 => "cardamom1000",
         }
     }
 
@@ -1243,7 +1256,11 @@ fn upgrade_to_spec_id(upgrade: RskNetworkUpgrade) -> SpecId {
         RskNetworkUpgrade::Lovell700
         | RskNetworkUpgrade::Reed800
         | RskNetworkUpgrade::Reed810
-        | RskNetworkUpgrade::Vetiver900 => SpecId::SHANGHAI,
+        // Cardamom carries no EVM spec change of its own: RSKIP378, 455, 559
+        // and 643 are Bridge rules, and RSKIP692 changes how a failing direct
+        // call to a precompile is settled, not which opcodes exist.
+        | RskNetworkUpgrade::Vetiver900
+        | RskNetworkUpgrade::Cardamom1000 => SpecId::SHANGHAI,
     }
 }
 
@@ -1744,8 +1761,15 @@ mod override_tests {
         }
         // With every later upgrade left out too, the ladder ends below it, and
         // reads as rskj's does: lovell700's rules are off and arrowhead600's on.
-        let last_four =
-            [h("lovell700", -1), h("reed800", -1), h("reed810", -1), h("vetiver900", -1)];
+        let last_four = [
+            h("lovell700", -1),
+            h("reed800", -1),
+            h("reed810", -1),
+            h("vetiver900", -1),
+            // cardamom1000 is the last rung, so it has to come out with them:
+            // left at 0 under upgrades that are off, it is itself out of order.
+            h("cardamom1000", -1),
+        ];
         let (ends, _) = RskHardforkConfig::rskj_regtest()
             .with_rskj_overrides(&last_four, &[])
             .unwrap();
@@ -1803,7 +1827,13 @@ mod override_tests {
             RskHardforkConfig::regtest(),
         ] {
             let (moved, _) = regtest
-                .with_rskj_overrides(&[h("reed810", 10), h("vetiver900", 20)], &[])
+                .with_rskj_overrides(
+                    // cardamom1000 moves with them: it is above vetiver900 on
+                    // the ladder, so leaving it at 0 would schedule it under an
+                    // upgrade that is not in force yet.
+                    &[h("reed810", 10), h("vetiver900", 20), h("cardamom1000", 30)],
+                    &[],
+                )
                 .unwrap();
             assert_eq!(moved.active_upgrade(0), RskNetworkUpgrade::Reed800);
             assert!(moved.has_rskip88(0) && moved.has_rskip197(9) && moved.has_rskip516(0));
@@ -1878,7 +1908,7 @@ mod override_tests {
     /// gave it after its latest release, is refused, as that release refuses
     /// it.
     #[test]
-    fn after_bridge_sync_moves_and_tbd1000_is_taken() {
+    fn after_bridge_sync_moves_and_cardamom1000_is_a_rung() {
         let mainnet = RskHardforkConfig::mainnet();
         assert!(!mainnet.has_are_bridge_txs_paid(369_999));
         assert!(mainnet.has_are_bridge_txs_paid(370_000));
@@ -1899,9 +1929,24 @@ mod override_tests {
             named.activations,
             RskHardforkConfig::rskj_regtest().activations
         );
-        assert!(RskHardforkConfig::rskj_regtest()
+        // cardamom1000 is a rung now: rskj renamed tbd1000 to it and hung
+        // RSKIP378, 455, 559, 643 and 692 on it. Its regtest schedules it at
+        // 0, which is where rskj_regtest already has it, so naming that height
+        // changes nothing and is accepted rather than refused.
+        let (taken, unnamed) = RskHardforkConfig::rskj_regtest()
             .with_rskj_overrides(&[h("cardamom1000", 0)], &[])
-            .is_err());
+            .unwrap();
+        assert!(unnamed.is_empty(), "cardamom1000 is modelled, not merely taken");
+        assert_eq!(
+            taken.active_upgrade(0),
+            RskNetworkUpgrade::Cardamom1000,
+            "rskj's regtest has it from block 0"
+        );
+        // Unscheduled on mainnet, as rskj's main.conf leaves it at -1.
+        assert_ne!(
+            RskHardforkConfig::mainnet().active_upgrade(u64::MAX),
+            RskNetworkUpgrade::Cardamom1000
+        );
     }
 }
 

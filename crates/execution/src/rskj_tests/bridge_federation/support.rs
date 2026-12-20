@@ -250,6 +250,7 @@ pub(super) fn upgrades_from_at(
         Reed800,
         Reed810,
         Vetiver900,
+        Cardamom1000,
     ]
     .into_iter()
     .filter(|upgrade| *upgrade >= from && cfg.activation_height(*upgrade).is_some())

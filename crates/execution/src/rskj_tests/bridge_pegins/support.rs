@@ -48,7 +48,7 @@ pub(super) type Ctx = revm::Context<
 >;
 
 /// The upgrades after genesis, in order.
-const LADDER: [RskNetworkUpgrade; 13] = [
+const LADDER: [RskNetworkUpgrade; 14] = [
     RskNetworkUpgrade::Orchid,
     RskNetworkUpgrade::Wasabi100,
     RskNetworkUpgrade::TwoToThree,
@@ -62,6 +62,7 @@ const LADDER: [RskNetworkUpgrade; 13] = [
     RskNetworkUpgrade::Reed800,
     RskNetworkUpgrade::Reed810,
     RskNetworkUpgrade::Vetiver900,
+    RskNetworkUpgrade::Cardamom1000,
 ];
 
 /// rskj's `ActivationConfigsForTest.<last>()`: every upgrade up to `last`

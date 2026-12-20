@@ -450,6 +450,7 @@ fn fingerroot500_at(height: u64) -> RskHardforkConfig {
         RskNetworkUpgrade::Lovell700,
         RskNetworkUpgrade::Reed800,
         RskNetworkUpgrade::Vetiver900,
+        RskNetworkUpgrade::Cardamom1000,
     ]
     .into_iter()
     .fold(RskHardforkConfig::regtest(), |ladder, upgrade| {
@@ -617,6 +618,7 @@ fn orchid_at(height: u64) -> RskHardforkConfig {
         RskNetworkUpgrade::Lovell700,
         RskNetworkUpgrade::Reed800,
         RskNetworkUpgrade::Vetiver900,
+        RskNetworkUpgrade::Cardamom1000,
     ]
     .into_iter()
     .fold(RskHardforkConfig::regtest(), |ladder, upgrade| {

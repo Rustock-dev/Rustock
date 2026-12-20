@@ -53,7 +53,7 @@ pub(super) const TESTNET_LOVELL700: u64 = 6_110_487;
 pub(super) const WEI_PER_SATOSHI: u64 = 10_000_000_000;
 
 /// The upgrades after genesis, in order.
-const LADDER: [RskNetworkUpgrade; 13] = [
+const LADDER: [RskNetworkUpgrade; 14] = [
     RskNetworkUpgrade::Orchid,
     RskNetworkUpgrade::Wasabi100,
     RskNetworkUpgrade::TwoToThree,
@@ -67,6 +67,7 @@ const LADDER: [RskNetworkUpgrade; 13] = [
     RskNetworkUpgrade::Reed800,
     RskNetworkUpgrade::Reed810,
     RskNetworkUpgrade::Vetiver900,
+    RskNetworkUpgrade::Cardamom1000,
 ];
 
 /// rskj's `ActivationConfigsForTest.<upgrade>()`: every upgrade up to `last`

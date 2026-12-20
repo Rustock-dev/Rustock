@@ -51,6 +51,7 @@ fn before_rskip415_remasc_pays_a_federator_at_its_btc_keys_address() {
         RskNetworkUpgrade::Reed800,
         RskNetworkUpgrade::Reed810,
         RskNetworkUpgrade::Vetiver900,
+        RskNetworkUpgrade::Cardamom1000,
     ] {
         hardforks = hardforks.with_hardfork(upgrade, None);
     }
