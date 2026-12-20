@@ -8981,6 +8981,39 @@ fn refused(response: JsonRpcResponse) -> Option<i64> {
 }
 
 /// A block's number on the chain this node follows, and on that chain alone.
+/// A run that starts at genesis is answered, not cut short.
+///
+/// Genesis comes from configuration rather than from a peer and has no uncles
+/// by construction. Regtest's carries `ommers_hash` of zero rather than the
+/// empty-list hash -- which is the header rskj builds -- and no uncles body is
+/// stored for it. `whole_block` used to accept a block with no stored uncles
+/// only when its `ommers_hash` was the empty-list hash, so a request starting
+/// at block 0 broke on its first iteration and answered success with an empty
+/// run, which a caller cannot tell from "this node holds nothing here".
+#[tokio::test]
+async fn raw_blocks_include_genesis_whose_uncles_hash_is_zero() {
+    let (state, _tmp) = setup_state();
+    follow_run(&state.store, 0..=2, |number| {
+        let mut header = test_header(number);
+        if number == 0 {
+            // As regtest's genesis is written, and rskj writes it.
+            header.ommers_hash = B256::ZERO;
+        }
+        header
+    });
+
+    let from_genesis = blocks_of(raw_blocks(&state, "0x0", "0x2").await);
+    assert_eq!(
+        from_genesis.len(),
+        3,
+        "a run from genesis must not stop before it starts"
+    );
+    let genesis_hash = state.store.canonical_hash(0).unwrap().unwrap();
+    let genesis = state.store.header(genesis_hash).unwrap().unwrap();
+    assert_eq!(from_genesis[0].0, in_full(&genesis));
+    assert!(from_genesis[0].1.is_empty(), "genesis names no uncles");
+}
+
 #[tokio::test]
 async fn block_number_by_hash_answers_for_the_chain_followed_alone() {
     let (state, _tmp) = setup_state();

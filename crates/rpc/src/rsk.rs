@@ -208,6 +208,16 @@ fn whole_block(
     let uncles = match held {
         Some(uncles) => uncles,
         None if header.ommers_hash == EMPTY_UNCLES_HASH => Vec::new(),
+        // Genesis has no uncles by construction, whatever its header says.
+        //
+        // It comes from configuration rather than from a peer, and regtest's
+        // carries `ommers_hash` of zero rather than the empty-list hash --
+        // which is what rskj builds, so the header is right and this check was
+        // the thing that had to accommodate it. Without this, a request that
+        // starts at block 0 breaks on its first iteration and answers success
+        // with an empty run, which a caller cannot tell from "this node holds
+        // nothing here".
+        None if number == 0 => Vec::new(),
         None => return Ok(None),
     };
     if uncles.iter().any(|uncle| uncle.extension_data.is_some()) {
