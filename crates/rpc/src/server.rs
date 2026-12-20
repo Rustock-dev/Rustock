@@ -566,6 +566,7 @@ async fn route(state: &RpcState, req: JsonRpcRequest) -> JsonRpcResponse {
         "evm_revert" => evm::evm_revert(id, &req.params, state),
         "evm_reset" => evm::evm_reset(id, state),
         "evm_mine" => evm::evm_mine(id, state),
+        "evm_mineWithUncles" => evm::evm_mine_with_uncles(id, &req.params, state),
         "evm_increaseTime" => evm::evm_increase_time(id, &req.params, state),
         "evm_startMining" => evm::evm_set_mining(id, state, true),
         "evm_stopMining" => evm::evm_set_mining(id, state, false),

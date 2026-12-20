@@ -51,6 +51,25 @@ pub trait MiningService: Send + Sync {
     /// which succeeds immediately at a trivial target and gives up at a real
     /// one.
     fn mine_one_now(&self) -> Result<u64, String>;
+
+    /// Mine `count` siblings of the best block, then one block on the best
+    /// block that names them as uncles, for `evm_mineWithUncles`. Answers the
+    /// new block's height and hash and the siblings' hashes.
+    ///
+    /// Development chains only, as [`Self::mine_one_now`]. A miner that
+    /// cannot (a test double) says so.
+    fn mine_with_uncles_now(&self, count: usize) -> Result<MinedWithUncles, String> {
+        let _ = count;
+        Err("this miner cannot mine uncles".into())
+    }
+}
+
+/// What `evm_mineWithUncles` mined.
+#[derive(Debug, Clone)]
+pub struct MinedWithUncles {
+    pub number: u64,
+    pub hash: alloy_primitives::B256,
+    pub uncles: Vec<alloy_primitives::B256>,
 }
 
 impl MiningService for rustock_execution::MinerServer {
@@ -59,6 +78,16 @@ impl MiningService for rustock_execution::MinerServer {
         // and a bounded give-up on anything harder.
         rustock_execution::mining::dev::mine_one(self, 1 << 18)
             .map(|info| info.block_included_height)
+            .map_err(|e| e.to_string())
+    }
+
+    fn mine_with_uncles_now(&self, count: usize) -> Result<MinedWithUncles, String> {
+        rustock_execution::mining::dev::mine_with_uncles(self, count, 1 << 18)
+            .map(|mined| MinedWithUncles {
+                number: mined.block.block_included_height,
+                hash: mined.block.block_hash,
+                uncles: mined.siblings,
+            })
             .map_err(|e| e.to_string())
     }
 

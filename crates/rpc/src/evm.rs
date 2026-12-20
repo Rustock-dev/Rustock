@@ -171,6 +171,67 @@ pub fn evm_mine(id: Value, state: &RpcState) -> JsonRpcResponse {
     }
 }
 
+/// `evm_mineWithUncles(count?)` — mine `count` uncles and the block that
+/// carries them: `count` siblings of the best block (1 by default, at most
+/// 10), stored beside the chain, then one block on the best block that names
+/// them. Answers `{number, hash, siblings}`: the siblings are the uncles it
+/// mined; the block may name more, as any block names every side block the
+/// node holds within the generation limit.
+///
+/// Not an rskj method. A development chain mined by one node never loses a
+/// race, so it never holds a block that could be an uncle, and a light
+/// client's uncle handling has nothing to run against. See
+/// `docs/evm-namespace.md`.
+pub fn evm_mine_with_uncles(id: Value, params: &Value, state: &RpcState) -> JsonRpcResponse {
+    if state.snapshots.is_none() {
+        return unavailable(id);
+    }
+    let Some(miner) = &state.miner else {
+        return JsonRpcResponse::error(
+            id,
+            INVALID_PARAMS,
+            "node was not started with mining enabled; evm_mineWithUncles needs --mine",
+        );
+    };
+    let count = match params.get(0) {
+        None | Some(Value::Null) => 1,
+        Some(v) => match parse_quantity(Some(v)) {
+            Some(n) if (1..=rustock_execution::mining::UNCLE_LIST_LIMIT as i64).contains(&n) => {
+                n as usize
+            }
+            _ => {
+                return JsonRpcResponse::error(
+                    id,
+                    INVALID_PARAMS,
+                    format!(
+                        "the number of uncles must be 1 to {}",
+                        rustock_execution::mining::UNCLE_LIST_LIMIT
+                    ),
+                );
+            }
+        },
+    };
+    match miner.mine_with_uncles_now(count) {
+        Ok(mined) => {
+            tracing::info!(
+                target: "rustock::rpc",
+                "evm_mineWithUncles: mined #{} with {} uncle(s)",
+                mined.number,
+                mined.uncles.len()
+            );
+            JsonRpcResponse::success(
+                id,
+                json!({
+                    "number": format!("0x{:x}", mined.number),
+                    "hash": format!("{:#x}", mined.hash),
+                    "siblings": mined.uncles.iter().map(|h| format!("{h:#x}")).collect::<Vec<_>>(),
+                }),
+            )
+        }
+        Err(e) => JsonRpcResponse::error(id, INVALID_PARAMS, e),
+    }
+}
+
 /// `evm_startMining()` / `evm_stopMining()`.
 ///
 /// rskj starts and stops a background miner thread. This node mines only when

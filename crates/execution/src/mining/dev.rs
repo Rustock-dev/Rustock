@@ -84,6 +84,74 @@ pub fn mine_one(
     solve_and_submit(server, &work, attempts)
 }
 
+/// What [`mine_with_uncles`] mined: the block on the chain, and the siblings
+/// of its parent it was offered as uncles, in the order they were mined.
+#[derive(Debug, Clone)]
+pub struct MinedWithUncles {
+    pub block: crate::mining::server::SubmittedBlockInfo,
+    pub siblings: Vec<alloy_primitives::B256>,
+}
+
+/// The beneficiary of the `index`-th sibling [`mine_with_uncles`] mines: a
+/// miner of its own, so that siblings mined on the same parent in the same
+/// second are distinct blocks. `0xec1e…` ("uncle"), then the index.
+pub fn sibling_beneficiary(index: u8) -> alloy_primitives::Address {
+    let mut bytes = [0u8; 20];
+    bytes[0] = 0xec;
+    bytes[1] = 0x1e;
+    bytes[19] = index.wrapping_add(1);
+    alloy_primitives::Address::from(bytes)
+}
+
+/// Mine `count` siblings of the best block and then one block on the best
+/// block, which names them as uncles: what a development chain has no other
+/// way to produce, since a node mining alone never loses a race.
+///
+/// Each sibling is a block on the best block's parent, empty and paid to a
+/// miner of its own ([`sibling_beneficiary`]), solved as any block is and
+/// connected beside the chain: it ties the best block and the selection rule
+/// keeps the block held first. The block mined after them is an ordinary
+/// [`mine_one`], whose work takes its uncles from the store as it always
+/// does (`select_uncles`), so the uncles reach the block by the same path a
+/// peer's losing block would.
+///
+/// `count` is 1 to [`UNCLE_LIST_LIMIT`](crate::mining::UNCLE_LIST_LIMIT), the
+/// most uncles one block may carry. The best block must not be genesis.
+pub fn mine_with_uncles(
+    server: &crate::MinerServer,
+    count: usize,
+    attempts: u32,
+) -> Result<MinedWithUncles, MineError> {
+    use crate::mining::server::ImportResult;
+
+    if count == 0 || count > crate::mining::UNCLE_LIST_LIMIT {
+        return Err(MineError::Uncles(format!(
+            "asked for {count} uncles; a block carries 1 to {}",
+            crate::mining::UNCLE_LIST_LIMIT
+        )));
+    }
+    let mut siblings = Vec::with_capacity(count);
+    for index in 0..count {
+        let beneficiary = sibling_beneficiary(index as u8);
+        let work = server
+            .build_sibling_work(beneficiary)
+            .map_err(MineError::Work)?;
+        let info = solve_and_submit(server, &work, attempts)?;
+        // Beside the chain, or there is no uncle: a sibling that took the
+        // head, or one already held, is a premise this function got wrong.
+        if info.block_imported_result != ImportResult::ImportedNotBest {
+            return Err(MineError::Uncles(format!(
+                "sibling {index} ({:?}) was {}, not stored beside the chain",
+                info.block_hash,
+                info.block_imported_result.as_str()
+            )));
+        }
+        siblings.push(info.block_hash);
+    }
+    let block = mine_one(server, attempts)?;
+    Ok(MinedWithUncles { block, siblings })
+}
+
 /// The search half of [`mine_one`], over work already built: find a Bitcoin
 /// nonce that clears `work.target` and submit the block.
 pub fn solve_and_submit(
@@ -150,6 +218,8 @@ pub enum MineError {
     Submit(crate::mining::server::SubmitError),
     Encode(String),
     NoSolution { attempts: u32 },
+    /// `evm_mineWithUncles` could not produce the uncles it was asked for.
+    Uncles(String),
 }
 
 impl std::fmt::Display for MineError {
@@ -158,6 +228,7 @@ impl std::fmt::Display for MineError {
             Self::Work(e) => write!(f, "could not build work to mine: {e:?}"),
             Self::Submit(e) => write!(f, "the solved block was rejected: {e:?}"),
             Self::Encode(e) => write!(f, "could not encode the solved block: {e}"),
+            Self::Uncles(e) => write!(f, "could not mine uncles: {e}"),
             Self::NoSolution { attempts } => write!(
                 f,
                 "no nonce cleared the target in {attempts} attempts per extra-nonce; \
