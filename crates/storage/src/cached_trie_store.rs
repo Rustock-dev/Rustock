@@ -511,4 +511,46 @@ mod tests {
         h.update(i.to_be_bytes());
         h.finalize()[..31].to_vec()
     }
+    /// A node written here is not in the database until a flush, so a second
+    /// store over the same handle cannot see it.
+    ///
+    /// This is the buffering working as designed, and it is also why the node
+    /// must not give the pool its own `RocksDbTrieStore` over the execution
+    /// store's database: a fresh regtest node built genesis state through this
+    /// store, nothing had flushed, and the miner's template builder -- reading
+    /// RocksDB directly -- reported the genesis state root missing, so the
+    /// first `evm_mine` failed and the head never moved.
+    ///
+    /// The lesson is not "flush more": a trie walk that dies on a node that is
+    /// merely unflushed looks exactly like one that reached a real dead end.
+    /// Readers share the execution store instead.
+    #[test]
+    fn a_buffered_write_is_invisible_to_another_store_on_the_same_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = open_test_db(tmp.path());
+        let cached = CachedTrieStore::with_defaults(db.clone());
+        let direct = crate::RocksDbTrieStore::from_db(db.clone());
+
+        let key = key_of(1);
+        let value = b"a node".to_vec();
+        cached.put(&key, &value);
+
+        assert_eq!(
+            cached.get(&key),
+            Some(value.clone()),
+            "the writer sees its own write"
+        );
+        assert_eq!(
+            direct.get(&key),
+            None,
+            "another store over the same database does not, until a flush"
+        );
+
+        cached.flush();
+        assert_eq!(
+            direct.get(&key),
+            Some(value),
+            "and does once it is flushed"
+        );
+    }
 }

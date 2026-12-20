@@ -2765,7 +2765,22 @@ async fn run(local_offset: Option<time::UtcOffset>) -> Result<()> {
 
     let trie_store_for_pool: Arc<dyn rustock_trie::TrieStore> = match &detached_for_readers {
         Some(t) => t.clone(),
-        None => Arc::new(rustock_storage::RocksDbTrieStore::from_db(store.db().clone())),
+        // The execution store itself, not another view of the same database.
+        //
+        // `CachedTrieStore` buffers writes: `put` appends to a `WriteBatch` and
+        // a `pending` map and does not write through. A `RocksDbTrieStore` over
+        // the same handle therefore cannot see a node execution has written but
+        // not yet flushed, and answers that it is absent -- which is not a
+        // slightly stale answer but a wrong one, since a trie walk that dies on
+        // a missing node looks exactly like one that reached a real dead end.
+        //
+        // A fresh regtest node hit this on its first block: genesis state is
+        // built through the execution store, nothing has flushed yet, and the
+        // miner's template builder could not find the genesis state root, so
+        // `evm_mine` failed with `ParentStateMissing` and the head never moved.
+        // Genesis is only the most reliable way to reach it; any unflushed node
+        // is invisible the same way.
+        None => trie_store_for_exec.clone(),
     };
     let pool_config = rustock_sync::txpool::PoolConfig {
         account_slots: args.account_slots,
