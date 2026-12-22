@@ -508,3 +508,47 @@ Beyond rskj: `utxos_registered_layout` and
 `flyover_utxos_registered_carries_the_derivation_hash_in_the_head` pin the
 ABI payload byte for byte, including the shortest-form `VarInt` encodings
 (`0xfd`, `0xfe`, `0xff`) of the values and output indexes.
+
+## co.rsk.peg.PegoutsWaitingForConfirmationsTest — RSKIP559 (Cardamom)
+
+From cardamom1000 `updateCollections` promotes the confirmed peg-out whose
+serialized Bitcoin transaction is lexicographically smallest
+(`Entry.BTC_TX_COMPARATOR`) rather than the first in Java `HashSet` iteration
+order. The comparator is not new: `serialize_pegouts_waiting_for_confirmations`
+has always ordered the stored set by those same bytes, "to preserve order
+amongst different implementations of sets". The rule adopts it for the choice.
+
+Most of rskj's new tests are about something rustock does not have. Below the
+rule rskj no longer reproduces `HashSet` order — its iteration changed between
+Java 17 and Java 21 — but looks the historic pick up in
+`HistoricalPegoutSelections{MainNet,TestNet,RegTest}Constants`, 17 rows on
+mainnet and 57 on testnet, falling back to `findFirst()` on a miss. rustock
+computes the order instead (`next_pegout_with_enough_confirmations`), so there
+is no dataset to test and a call the dataset never recorded is handled the
+same as one it did. The 17 mainnet rows were checked against this node rather
+than ported: every one resolves to a block between 3,334,327 and 7,073,815
+that rustock re-executed with matching state roots, two of them are the blocks
+the `HashSet` capacity rules were derived from, and the only row after
+RSKIP326 has its selection on chain, where rustock's own receipt names the
+same transaction the table holds.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| getNextPegoutWithEnoughConfirmation_multipleMatch_rskip559Off | covered | `before_rskip559_the_next_pegout_is_the_first_confirmed_one_the_set_walks_to`, against rskj's own `LEGACY_FIND_FIRST_HASH` |
+| getNextPegoutWithEnoughConfirmations_rskip559 | covered | `from_rskip559_the_next_pegout_is_the_smallest_confirmed_one_by_serialized_bytes`, against rskj's own `COMPARATOR_PICK_HASH` |
+| getNextPegout_rskip559_noEligibleEntries_returnsEmpty | covered | same test's block-9 leg, and `rskip559_still_promotes_nothing_until_an_entry_is_confirmed` |
+| getNextPegout_rskip559_singleEligibleEntry_returnsIt | covered | `rskip559_still_promotes_nothing_until_an_entry_is_confirmed` |
+| getNextPegout_rskip559_ignoresHistoricalSelection | n/a | there is no dataset to ignore |
+| getNextPegout_beforeRskip559_{multipleEligible_usesHistoricalSelection, datasetMiss_fallsBackToFindFirst, emptyDataset_fallsBackToFindFirst, datasetMiss_singleEligible_returnsIt, historicalSelectionIsTheOnlyEligibleEntry_returnsIt} (5) | n/a | all describe the dataset lookup. The behaviour they protect — the pre-rule pick — is pinned directly against mainnet by `rskj_next_pegout_hashset_iteration_order_groundtruth` (#3,345,557) and the capacity tests (#3,344,303) |
+| getNextPegout_beforeRskip559_historicalSelection{NotEligible, WithNoEligibleEntries, DiffersFromTheOnlyEligibleEntry}_throws (3) | n/a | the `IllegalStateException` guards a stale dataset row; with no dataset there is no row to be stale |
+| entryComparators | covered | `rskj_pegouts_waiting_for_confirmations_{legacy,with_hash}_roundtrip` already pin the comparator as the storage order |
+| HistoricalPegoutSelectionsConstantsTest (11) | n/a | pins the dataset's size, digest and immutability |
+| BridgeSupportProcessConfirmedPegoutsTest.updateCollections_fromRskip559_whenSeveralPegoutsAreConfirmable_shouldConfirmTheFirstInTheDeterministicOrder | covered | `from_rskip559_update_collections_takes_the_smallest_confirmed_pegout`, end to end over mainnet's two peg-outs of #3,344,303 |
+| ...whenCalledRepeatedly_shouldConfirmOnePegoutPerCallInTheDeterministicOrder | gap | one promotion per call is pinned by the existing `updateCollections` ports; the order across calls is the same comparator applied again |
+| ...beforeRskip559_* (3) | n/a | the dataset again |
+
+Beyond rskj: `rskip559_promotes_the_lexicographically_smallest_eligible_pegout`
+runs both rules over the real entries of mainnet #3,345,557 and asserts they
+*disagree* — the bucket walk takes `a7c69a46…`, the comparator the smaller
+`0260d432…` — so a Cardamom node replaying that block under the wrong rule
+fails the test rather than the chain.

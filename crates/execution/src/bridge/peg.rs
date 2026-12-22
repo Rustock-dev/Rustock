@@ -4029,6 +4029,7 @@ pub fn update_collections<CTX: crate::RskContextTr>(
             block_number,
             min_confirmations,
             loaded_pegouts,
+            hardfork_cfg.has_rskip559(block_number),
         );
 
         if let Some(pos) = confirmed_pos {
@@ -4845,14 +4846,50 @@ fn build_svp_fund_transaction<CTX: crate::RskContextTr>(
 /// and `HashMap.putVal` doubled its table whenever one left it more than
 /// three quarters full (`walked_hashset_capacity`); `entries` holds them too.
 /// Returns the index into `entries`.
+///
+/// **From RSKIP559 none of that applies.** The pick is `min` by
+/// `Entry.BTC_TX_COMPARATOR` — the lexicographic unsigned-byte order of
+/// `btcTransaction.bitcoinSerialize()` — over the eligible entries, so the
+/// bucket walk, the capacity and the JVM go away entirely. That comparator
+/// is not new: `serialize_pegouts_waiting_for_confirmations` has always
+/// ordered the stored set by the same bytes, "to preserve order amongst
+/// different implementations of sets". The rule adopts it for the choice as
+/// well.
+///
+/// rskj reaches the same answer by a different route below the rule: rather
+/// than reproduce `HashSet` order, whose iteration changed between Java 17
+/// and Java 21, it looks the historic pick up in
+/// `HistoricalPegoutSelections*Constants` — 17 rows on mainnet, 57 on
+/// testnet — and falls back to `findFirst()` on a miss. rustock needs no
+/// such table: it computes the order instead of inheriting it, so a call the
+/// table never recorded is handled the same way as one it did.
 pub(crate) fn next_pegout_with_enough_confirmations(
     entries: &[PegoutWaitingForConfirmations],
     current_block: u64,
     min_confirmations: u64,
     loaded: usize,
+    rskip559: bool,
 ) -> Option<usize> {
     if entries.is_empty() {
         return None;
+    }
+
+    let has_enough = |entry: &PegoutWaitingForConfirmations| {
+        current_block
+            .checked_sub(entry.rsk_block_height)
+            .is_some_and(|d| d >= min_confirmations)
+    };
+
+    if rskip559 {
+        // `min_by` keeps the first of equal elements, and two entries cannot
+        // serialize alike: `PegoutsWaitingForConfirmations.add` refuses an
+        // entry whose BTC transaction equals one already held.
+        return entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| has_enough(entry))
+            .min_by(|(_, a), (_, b)| a.btc_tx_raw.cmp(&b.btc_tx_raw))
+            .map(|(index, _)| index);
     }
 
     let cap = walked_hashset_capacity(loaded, entries.len());
@@ -4867,11 +4904,10 @@ pub(crate) fn next_pegout_with_enough_confirmations(
     }
 
     // findFirst over the confirmation-filtered stream in iteration order.
-    buckets.into_values().flatten().find(|&i| {
-        current_block
-            .checked_sub(entries[i].rsk_block_height)
-            .is_some_and(|d| d >= min_confirmations)
-    })
+    buckets
+        .into_values()
+        .flatten()
+        .find(|&i| has_enough(&entries[i]))
 }
 
 /// Java `HashSet(Collection)` / `HashMap(int)` table capacity for a set built
@@ -8762,17 +8798,11 @@ mod tests {
         assert_eq!(items[2][0], 0x02, "third item should be hash2");
     }
 
-    /// rskj `getNextPegoutWithEnoughConfirmations` selects the first confirmed
-    /// entry in Java `HashSet` iteration order — not storage (btc-tx-sorted)
-    /// order. Groundtruth from RSK Mainnet block #3,345,557 (migration window):
-    /// two pegout entries share creation height 3,341,556 and both confirm at
-    /// this block (min 4000 confirmations), so the tie is broken purely by
-    /// HashSet bucket order. rskj moved the `a7c69a46…` input tx
-    /// (pegoutCreationRskTxHash `26dc74c8…`) into pegoutsWaitingForSignatures,
-    /// leaving the lexicographically-smaller `0260d432…` tx in the set. A naive
-    /// btc-tx-sorted selection would pick the wrong one and fork the chain.
-    #[test]
-    fn rskj_next_pegout_hashset_iteration_order_groundtruth() {
+    /// The two real peg-out entries of mainnet #3,345,557, with the eleven
+    /// fillers that give the set its true size. Returns the one rskj kept and
+    /// the one it promoted, which the two selection rules disagree about.
+    fn the_two_eligible_pegouts_of_3_345_557(
+    ) -> (Vec<u8>, Vec<u8>, Vec<PegoutWaitingForConfirmations>) {
         // The two real h=3,341,556 entries from the diverging cell at #3,345,557.
         // rskj-selected (moved to WFS): btc spends input a7c69a46…:1.
         let selected_btc = hex::decode(
@@ -8800,13 +8830,98 @@ mod tests {
             entries.push(mk(&[1, 0, 0, 0, i], 3_345_000));
         }
 
-        let pos = next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len())
+        (kept_btc, selected_btc, entries)
+    }
+
+    /// rskj `getNextPegoutWithEnoughConfirmations` selects the first confirmed
+    /// entry in Java `HashSet` iteration order — not storage (btc-tx-sorted)
+    /// order. Groundtruth from RSK Mainnet block #3,345,557 (migration window):
+    /// two pegout entries share creation height 3,341,556 and both confirm at
+    /// this block (min 4000 confirmations), so the tie is broken purely by
+    /// HashSet bucket order. rskj moved the `a7c69a46…` input tx
+    /// (pegoutCreationRskTxHash `26dc74c8…`) into pegoutsWaitingForSignatures,
+    /// leaving the lexicographically-smaller `0260d432…` tx in the set. A naive
+    /// btc-tx-sorted selection would pick the wrong one and fork the chain.
+    #[test]
+    fn rskj_next_pegout_hashset_iteration_order_groundtruth() {
+        let (_kept_btc, selected_btc, entries) = the_two_eligible_pegouts_of_3_345_557();
+
+        let pos =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), false)
             .expect("one confirmed entry");
         assert_eq!(
             entries[pos].btc_tx_raw, selected_btc,
             "must promote the a7c69a46… tx (HashSet bucket 9) like rskj, not the \
              lexicographically-smaller 0260d432… tx (bucket 20)"
         );
+    }
+
+    /// rskj's `getNextPegoutWithEnoughConfirmations_rskip559` against the same
+    /// mainnet groundtruth: from RSKIP559 the pick is `min` by
+    /// `BTC_TX_COMPARATOR`, so the very entry the bucket walk refused --
+    /// `0260d432…`, the lexicographically smaller of the two -- is the one
+    /// promoted. The two rules disagree on this real block, which is what
+    /// makes it worth pinning: a Cardamom node replaying #3,345,557 under the
+    /// new rule would pick the other transaction, and must not.
+    #[test]
+    fn rskip559_promotes_the_lexicographically_smallest_eligible_pegout() {
+        let (kept_btc, selected_btc, entries) = the_two_eligible_pegouts_of_3_345_557();
+
+        let legacy =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), false)
+                .expect("one confirmed entry");
+        let sorted =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), true)
+                .expect("one confirmed entry");
+
+        assert_eq!(entries[legacy].btc_tx_raw, selected_btc);
+        assert_eq!(
+            entries[sorted].btc_tx_raw, kept_btc,
+            "from RSKIP559 the comparator takes the smaller serialization"
+        );
+        assert_ne!(legacy, sorted, "the rules disagree here, which is the point");
+        // The comparator ignores the loaded count entirely: the HashSet
+        // capacity that decided the legacy pick has nothing left to decide.
+        for loaded in [0, 1, 12, 13, 24] {
+            assert_eq!(
+                next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, loaded, true),
+                Some(sorted)
+            );
+        }
+    }
+
+    /// rskj's `getNextPegout_rskip559_noEligibleEntries_returnsEmpty` and
+    /// `..._singleEligibleEntry_returnsIt`: confirmations are still the filter,
+    /// and the comparator only decides among what survives it.
+    #[test]
+    fn rskip559_still_promotes_nothing_until_an_entry_is_confirmed() {
+        let (kept_btc, selected_btc, entries) = the_two_eligible_pegouts_of_3_345_557();
+
+        // One block short of the 4,000 confirmations either entry needs.
+        assert_eq!(
+            next_pegout_with_enough_confirmations(&entries, 3_345_555, 4000, entries.len(), true),
+            None
+        );
+        // At the boundary both are eligible and the smaller serialization wins.
+        let both =
+            next_pegout_with_enough_confirmations(&entries, 3_345_556, 4000, entries.len(), true)
+                .expect("both confirmed");
+        assert_eq!(entries[both].btc_tx_raw, kept_btc);
+        // With only the larger one eligible, it is promoted despite its bytes.
+        let only_the_larger: Vec<_> = entries
+            .iter()
+            .filter(|e| e.btc_tx_raw != kept_btc)
+            .cloned()
+            .collect();
+        let one = next_pegout_with_enough_confirmations(
+            &only_the_larger,
+            3_345_557,
+            4000,
+            only_the_larger.len(),
+            true,
+        )
+        .expect("one confirmed entry");
+        assert_eq!(only_the_larger[one].btc_tx_raw, selected_btc);
     }
 
     /// rskj caches the pegouts-waiting-for-confirmations set as
@@ -8881,7 +8996,8 @@ mod tests {
         }
         assert_eq!(entries.len(), 13);
         assert_eq!(java_hashset_capacity(entries.len()), 32);
-        let pos = next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len())
+        let pos =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), false)
             .expect("one confirmed entry");
         assert_eq!(entries[pos].btc_tx_raw, selected_btc);
     }
@@ -8923,7 +9039,7 @@ mod tests {
         assert_eq!(entries.len(), 12);
         // n=12 → the HashSet(Collection) constructor pre-sizes to 32.
         assert_eq!(java_hashset_capacity(12), 32);
-        let pos = next_pegout_with_enough_confirmations(&entries, 3_344_303, 4000, entries.len())
+        let pos = next_pegout_with_enough_confirmations(&entries, 3_344_303, 4000, entries.len(), false)
             .expect("a confirmed entry");
         assert_eq!(
             entries[pos].btc_tx_raw, rskj_btc,

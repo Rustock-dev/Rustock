@@ -1,10 +1,14 @@
 //! rskj's `PegoutsWaitingForConfirmationsTest`, and the set `updateCollections`
-//! walks for the next peg-out with its confirmations. Before RSKIP559, which
-//! is `tbd1000` in the release's `reference.conf` and so on no network,
+//! walks for the next peg-out with its confirmations. Before RSKIP559
 //! `getNextPegoutWithEnoughConfirmations` takes the first confirmed peg-out in
 //! the order a Java `HashSet` walks its table: bucket by bucket, in a table
 //! sized when `BridgeStorageProvider` read the set and grown by what the same
-//! call added to it.
+//! call added to it. From RSKIP559 (cardamom1000) it takes the confirmed
+//! peg-out whose serialized Bitcoin transaction is lexicographically smallest,
+//! and the table stops mattering.
+//!
+//! Both picks are pinned here against the same fixture and rskj's own expected
+//! hashes, `LEGACY_FIND_FIRST_HASH` and `COMPARATOR_PICK_HASH`.
 
 use super::support::*;
 use crate::bridge::peg::{self, PegoutWaitingForConfirmations};
@@ -28,13 +32,10 @@ fn paying(to: u8, value: u64) -> bitcoin::Transaction {
     btc_transaction(vec![spend], &[(value, p2pkh(&hash160(&public_key(&[to]))))])
 }
 
-/// `getNextPegoutWithEnoughConfirmation_multipleMatch_rskip559Off`: of the
-/// eight peg-outs rskj's test keeps, the four made at block 5 have their five
-/// confirmations at block 10, and the one taken is the first of them the
-/// set's table of 16 walks to, `53efc6f7…`.
-#[test]
-fn before_rskip559_the_next_pegout_is_the_first_confirmed_one_the_set_walks_to() {
-    let entries: Vec<PegoutWaitingForConfirmations> = [
+/// The eight peg-outs rskj's test keeps: four made at block 5, which have
+/// their five confirmations at block 10, and four that do not.
+fn rskjs_eight_pegouts() -> Vec<PegoutWaitingForConfirmations> {
+    [
         (2, 150, 32),
         (5, BTC, 100),
         (4, 50 * BTC, 7),
@@ -50,8 +51,17 @@ fn before_rskip559_the_next_pegout_is_the_first_confirmed_one_the_set_walks_to()
         rsk_block_height: height,
         rsk_tx_hash: None,
     })
-    .collect();
-    let next = peg::next_pegout_with_enough_confirmations(&entries, 10, 5, entries.len())
+    .collect()
+}
+
+/// `getNextPegoutWithEnoughConfirmation_multipleMatch_rskip559Off`: of the
+/// eight peg-outs rskj's test keeps, the four made at block 5 have their five
+/// confirmations at block 10, and the one taken is the first of them the
+/// set's table of 16 walks to, `53efc6f7…`.
+#[test]
+fn before_rskip559_the_next_pegout_is_the_first_confirmed_one_the_set_walks_to() {
+    let entries = rskjs_eight_pegouts();
+    let next = peg::next_pegout_with_enough_confirmations(&entries, 10, 5, entries.len(), false)
         .expect("a peg-out with its confirmations");
     let taken: bitcoin::Transaction =
         bitcoin::consensus::deserialize(&entries[next].btc_tx_raw).expect("a transaction");
@@ -149,5 +159,68 @@ fn a_migration_and_a_pegout_built_in_the_call_double_the_set_walked() {
     assert_eq!(
         waiting_for_signatures(&mut collections),
         raw(FIRST_OF_32_BUCKETS)
+    );
+}
+
+/// `getNextPegoutWithEnoughConfirmations_rskip559`: the same eight peg-outs,
+/// the same four confirmed at block 10, and a different one taken --
+/// `fdd781c4…`, the smallest of the four by serialized bytes. rskj's own
+/// `COMPARATOR_PICK_HASH`.
+#[test]
+fn from_rskip559_the_next_pegout_is_the_smallest_confirmed_one_by_serialized_bytes() {
+    let entries = rskjs_eight_pegouts();
+    let next = peg::next_pegout_with_enough_confirmations(&entries, 10, 5, entries.len(), true)
+        .expect("a peg-out with its confirmations");
+    let taken: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&entries[next].btc_tx_raw).expect("a transaction");
+    assert_eq!(
+        taken.compute_txid().to_string(),
+        "fdd781c46b5ad7993b3f133e3af94b2e3cbcc8d19e443dfc6b555a1b0bac1527"
+    );
+
+    // The set's table size decided the legacy pick and decides nothing now.
+    for loaded in [0, 1, 8, 12, 24] {
+        assert_eq!(
+            peg::next_pegout_with_enough_confirmations(&entries, 10, 5, loaded, true),
+            Some(next)
+        );
+    }
+
+    // Nothing is confirmed one block earlier, under either rule.
+    for rskip559 in [false, true] {
+        assert_eq!(
+            peg::next_pegout_with_enough_confirmations(&entries, 9, 5, entries.len(), rskip559),
+            None
+        );
+    }
+}
+
+/// rskj's
+/// `updateCollections_fromRskip559_whenSeveralPegoutsAreConfirmable_shouldConfirmTheFirstInTheDeterministicOrder`,
+/// end to end and against the same fixture as the legacy case above. The two
+/// confirmable peg-outs are mainnet's at #3,344,303: `20806dad…`, whose input
+/// is `58fc2de2…`, and `415c14…`, whose input is `961576fe…`. A table of 16
+/// walks to the second first, which is what the Bridge takes at hop400. From
+/// cardamom1000 the smaller serialization decides and it takes the first --
+/// the same transaction rskj's historical dataset records for that block,
+/// reached without consulting any dataset.
+#[test]
+fn from_rskip559_update_collections_takes_the_smallest_confirmed_pegout() {
+    assert!(
+        raw(FIRST_OF_32_BUCKETS) < raw(FIRST_OF_16_BUCKETS),
+        "58fc2de2… sorts before 961576fe…"
+    );
+
+    let mut collections = Collections::mainnet_at(MAINNET_CARDAMOM1000);
+    collections.active(1, 10);
+    collections.requests(3);
+    eleven_waiting(&mut collections);
+    collections.update();
+
+    assert_eq!(collections.waiting().len(), 11, "one taken, the batch added");
+    assert_eq!(
+        waiting_for_signatures(&mut collections),
+        raw(FIRST_OF_32_BUCKETS),
+        "the comparator takes the one the table of 16 walked to second"
     );
 }

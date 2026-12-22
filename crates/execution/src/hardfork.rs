@@ -1263,6 +1263,14 @@ impl RskHardforkConfig {
     pub fn has_rskip643(&self, block_number: u64) -> bool {
         self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
     }
+
+    /// RSKIP559: the peg-out promoted by `updateCollections` is the eligible
+    /// one whose serialized Bitcoin transaction is lexicographically smallest,
+    /// rather than the first in Java `HashSet` iteration order
+    /// (Cardamom1000).
+    pub fn has_rskip559(&self, block_number: u64) -> bool {
+        self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
+    }
 }
 
 fn upgrade_to_spec_id(upgrade: RskNetworkUpgrade) -> SpecId {
