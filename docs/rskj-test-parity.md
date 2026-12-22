@@ -380,3 +380,34 @@ method, declares 23,000 gas and then throws — a real failing direct call.
 | TransactionFeeSettlementTest.successfulTransactionKeepsItsInternalTransactions | gap | same |
 | RSKIP692 vectors 9 and 10 | not applicable | they need RSKIP545 (set-code transactions), which rustock does not implement |
 | RSKIP692 vector 11 (`eth_call`, `eth_estimateGas`) | partly covered | `a_failing_direct_call_is_an_error_for_a_local_call`, from activation only. Before it rustock answers a local failing direct call as a success where rskj reports the exception — a divergence older than this rule, in the RPC rather than in consensus |
+
+## co.rsk.peg.ReleaseTransactionBuilderTest — RSKIP378 (Cardamom)
+
+rskj at 37db57eaf (PRs #3594, #3602). The ports are in
+`crates/execution/src/rskj_tests/bridge_pegouts/rskip378_release_tx_size_test.rs`.
+
+rskj's tests drive `ReleaseTransactionBuilder` through a mocked wallet; the
+ports call rustock's builder directly with the same federation —
+`P2shP2wshErpFederationBuilder`'s default of twenty members, eleven
+signatures, mainnet's emergency keys — and assert the UTXO counts either side
+of each boundary, which is what rskj's constants are.
+
+Every one of rskj's constants is reproduced exactly, which is the evidence
+that the estimator matches: `P2SH_P2WSH_ERP_UTXO_COUNT_OVER_MAX_TX_SIZE_VETIVER`
+(2,438), `..._WHEN_ONE_OUTPUT` (184), `..._FLYOVER_..._WHEN_ONE_OUTPUT` (181),
+and the batched `@CsvSource` rows on both sides of the rule.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| buildBatchedPegouts_whenTxExceedsMaxTxSizeAllowed_preRSKIP378_... | covered | `before_rskip378_a_batched_pegout_stops_at_bitcoinjs_own_size` |
+| buildBatchedPegouts_whenTxIsAlmostExceedingMaxTxSizeAllowed_preRSKIP378_... | covered | same |
+| buildBatchedPegouts_whenTxExceedsMaxTxSizeAllowed_... (from activation) | covered | `from_rskip378_a_batched_pegout_stops_at_ninety_thousand_vbytes` |
+| buildBatchedPegouts_whenTxIsAlmostExceedingMaxTxSizeAllowed_... (from activation) | covered | same |
+| buildMigrationTransaction_whenTxExceedMaxTxSizeAllowed_preRSKIP378_... | covered | `a_migrations_single_output_moves_the_boundary` |
+| buildMigrationTransaction_whenTxIsAlmostExceedingMaxTxSizeAllowed_preRSKIP378_... | covered | same |
+| buildMigrationTransaction_whenTxExceedMaxTxSizeAllowed_... (from activation) | covered | same |
+| buildMigrationTransaction_whenTxIsAlmostExceedingMaxTxSizeAllowed_... (from activation) | covered | same |
+| buildMigrationTransaction_whenTxWithFlyoverUtxosExceedMaxTxSizeAllowed_... | covered | `a_flyover_redeem_costs_three_inputs_of_room` |
+| buildMigrationTransaction_whenTxWithFlyoverUtxosIsAlmostExceeding... | covered | same |
+| buildAmountTo_whenTxExceedsMaxTxSizeAllowed_... (standard multisig, 277) | gap | rskj runs it under iris300, so it is bitcoinj's own 100,000-byte ceiling rather than RSKIP378's; rustock's pre-378 path is covered by the vetiver rows above, at a federation whose boundary the ports pin exactly |
+| buildEmptyWalletTo_whenTxExceedsMaxTxSizeAllowed_... (three nested classes) | gap | the refund builder's own size ceiling, unchanged by RSKIP378 |

@@ -18,5 +18,6 @@ mod pegouts_waiting_for_confirmations_test;
 mod poc_sighash_test;
 mod point_at_infinity_signer_test;
 mod release_transaction_builder_test;
+mod rskip378_release_tx_size_test;
 mod support;
 mod what_a_call_writes_back_test;

@@ -1495,6 +1495,7 @@ fn emit_pegin_rejection_release<CTX: crate::RskContextTr>(
         fee_per_kb,
         tx_version,
         format >= 4000,
+        hardfork_cfg.has_rskip378(rsk_height),
     )?;
     tracing::debug!(
         "pegin rejection release: utxos {} fee_per_kb {} built {:?}",
@@ -2770,7 +2771,13 @@ fn emit_flyover_rejection_release<CTX: crate::RskContextTr>(
     let built = if input_redeems.iter().all(|r| *r == input_redeems.first().copied().unwrap_or(&[])) {
         let single = input_redeems.first().copied().unwrap_or(&[]);
         super::release_tx::build_empty_wallet_to(
-            &utxos, &refund_script, single, fee_per_kb, tx_version, is_segwit,
+            &utxos,
+            &refund_script,
+            single,
+            fee_per_kb,
+            tx_version,
+            is_segwit,
+            hardfork_cfg.has_rskip378(rsk_height),
         )?
     } else {
         build_flyover_empty_wallet_multi(
@@ -2780,6 +2787,7 @@ fn emit_flyover_rejection_release<CTX: crate::RskContextTr>(
             fee_per_kb,
             tx_version,
             is_segwit,
+            hardfork_cfg.has_rskip378(rsk_height),
         )?
     };
     if let Some(built) = built {
@@ -2826,6 +2834,7 @@ fn build_flyover_empty_wallet_multi(
     fee_per_kb: u64,
     version: i32,
     is_segwit: bool,
+    rskip378: bool,
 ) -> Result<Option<super::release_tx::BuiltPegout>, super::release_tx::UncountableSignatures> {
     use bitcoin::{
         absolute::LockTime, transaction::Version, Amount, OutPoint, Sequence, TxIn, TxOut, Witness,
@@ -2895,7 +2904,12 @@ fn build_flyover_empty_wallet_multi(
     }
     tx.output[0].value = Amount::from_sat(value);
 
-    if !super::release_tx::fill_inputs(&mut tx, input_redeems.iter().copied(), is_segwit) {
+    if !super::release_tx::fill_inputs(
+        &mut tx,
+        input_redeems.iter().copied(),
+        is_segwit,
+        rskip378,
+    ) {
         return Ok(None);
     }
     Ok(Some(super::release_tx::BuiltPegout { tx, used_utxos: utxos.to_vec() }))
@@ -3018,6 +3032,7 @@ pub fn release_btc<CTX: crate::RskContextTr>(
             fee_per_kb,
             hardfork_cfg.has_rskip271(block_number),
             segwit,
+            hardfork_cfg.has_rskip378(block_number),
             config,
         );
         let min_value = config.minimum_pegout_tx_value.max(require_funds_for_fee);
@@ -3179,6 +3194,8 @@ pub fn update_collections<CTX: crate::RskContextTr>(
     let block_number = revm::context_interface::Block::number(ctx.block()).to::<u64>();
     let use_tx_hash = hardfork_cfg.has_rskip146(block_number);
     let use_rskip271 = hardfork_cfg.has_rskip271(block_number);
+    // RSKIP378 holds every release this call builds to 90,000 vbytes.
+    let rskip378 = hardfork_cfg.has_rskip378(block_number);
 
     // rskj BridgeSupport.updateCollections logs an update_collections event;
     // the single-topic legacy format applies before RSKIP146, the Solidity
@@ -3407,6 +3424,7 @@ pub fn update_collections<CTX: crate::RskContextTr>(
                             fee_per_kb,
                             tx_version,
                             is_segwit,
+                            rskip378,
                         )? {
                             Some(built) => {
                                 settle(
@@ -3446,6 +3464,7 @@ pub fn update_collections<CTX: crate::RskContextTr>(
                             fee_per_kb,
                             tx_version,
                             is_segwit,
+                            rskip378,
                         )
                     };
                     let mut batched: &[ReleaseRequest] = &pending;
@@ -3964,6 +3983,7 @@ fn create_svp_spend_transaction<CTX: crate::RskContextTr>(
         proposed_threshold,
         proposed_format,
         config,
+        hardfork_cfg.has_rskip378(block_number),
     );
     let value_to_send = (value_to_proposed + value_to_flyover).saturating_sub(fees);
 
@@ -4014,10 +4034,14 @@ fn calculate_svp_spend_tx_fees<CTX: crate::RskContextTr>(
     proposed_threshold: usize,
     proposed_format: u64,
     config: &BridgeConstants,
+    rskip378: bool,
 ) -> u64 {
-    // calculatePegoutTxSize: a P2SH-P2WSH (format ≥ 4000) federation is sized as
-    // a segwit tx (witness-discounted vsize); otherwise as a legacy tx.
-    let size = if proposed_format >= 4000 {
+    // calculatePegoutTxSize: from RSKIP378 one estimator sizes every
+    // federation; before it the sizer went by the format, a P2SH-P2WSH one
+    // (format >= 4000) as a segwit tx and any other as a legacy tx.
+    let size = if rskip378 {
+        pegout_vsize_rskip378(proposed_redeem, proposed_script, proposed_threshold, 2, 1)
+    } else if proposed_format >= 4000 {
         pegout_tx_size_segwit(proposed_redeem, proposed_script, proposed_threshold, 2, 1)
     } else {
         pegout_tx_size_legacy(proposed_redeem, proposed_script, proposed_threshold, 2, 1)
@@ -4057,6 +4081,57 @@ fn pegout_tx_size_segwit(
     let total_size = base_size + signing_size + inputs * redeem.len();
     let tx_weight = total_size + 3 * base_size;
     tx_weight / 4
+}
+
+/// rskj `BridgeUtils.simulateSegwitPegoutVSize` (RSKIP378): one estimator
+/// for every federation, segwit or not. It lays out a representative
+/// transaction -- `inputs` inputs whose scriptSig is the 36-byte
+/// witness-program push and whose witness spends the federation's redeem
+/// script, `outputs` outputs paying the federation -- and sizes it with
+/// `estimateUnsignedSegwitTxVSize`.
+///
+/// Before RSKIP378 the sizer went by the federation's format, and the segwit
+/// branch of it left the inputs out of the base size altogether, which rskj
+/// calls a bug of its own. This replaces both branches.
+fn pegout_vsize_rskip378(
+    redeem: &[u8],
+    fed_script: &bitcoin::ScriptBuf,
+    threshold: usize,
+    inputs: usize,
+    outputs: usize,
+) -> usize {
+    const SEGWIT_COMPATIBLE_SCRIPT_SIG_SIZE: usize = 36;
+    let input: Vec<bitcoin::TxIn> = (0..inputs)
+        .map(|_| bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::all_zeros()),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::from_bytes(vec![
+                0;
+                SEGWIT_COMPATIBLE_SCRIPT_SIG_SIZE
+            ]),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        })
+        .collect();
+    let output: Vec<bitcoin::TxOut> = (0..outputs)
+        .map(|_| bitcoin::TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: fed_script.clone(),
+        })
+        .collect();
+    let tx = BtcTransaction {
+        version: bitcoin::transaction::Version(1),
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input,
+        output,
+    };
+    super::release_tx::unsigned_segwit_vsize(
+        &tx,
+        std::iter::repeat_n(redeem, inputs),
+        threshold,
+    )
 }
 
 /// rskj `BridgeUtils.calculateLegacyTxSize`: serialize a tx with `inputs`
@@ -4286,6 +4361,7 @@ fn build_svp_fund_transaction<CTX: crate::RskContextTr>(
         fee_per_kb,
         2,
         is_segwit,
+        hardfork_cfg.has_rskip378(block_number),
     )
 }
 
@@ -4554,6 +4630,7 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
                 fee_per_kb,
                 migration_tx_version,
                 retiring_is_segwit,
+                hardfork_cfg.has_rskip378(block_number),
             ) {
                 Ok(Some(b)) => break Ok(b),
                 Ok(None) => target /= 2,
@@ -6136,6 +6213,7 @@ fn regular_pegout_tx_size(
     num_sigs_required: u64,
     rskip271: bool,
     segwit: bool,
+    rskip378: bool,
 ) -> u64 {
     const INPUTS: u64 = 2;
     const OUTPUTS: u64 = 2;
@@ -6162,7 +6240,9 @@ fn regular_pegout_tx_size(
         INPUTS as usize,
         OUTPUTS as usize,
     );
-    let size = if segwit {
+    let size = if rskip378 {
+        pegout_vsize_rskip378(redeem, &fed_script, threshold, inputs, outputs)
+    } else if segwit {
         pegout_tx_size_segwit(redeem, &fed_script, threshold, inputs, outputs)
     } else {
         pegout_tx_size_legacy(redeem, &fed_script, threshold, inputs, outputs)
@@ -6178,9 +6258,11 @@ fn require_funds_for_fee(
     fee_per_kb: u64,
     rskip271: bool,
     segwit: bool,
+    rskip378: bool,
     config: &BridgeConstants,
 ) -> u64 {
-    let pegout_size = regular_pegout_tx_size(redeem, num_sigs_required, rskip271, segwit);
+    let pegout_size =
+        regular_pegout_tx_size(redeem, num_sigs_required, rskip271, segwit, rskip378);
     let base = fee_per_kb * pegout_size / 1000;
     base + base * config.minimum_pegout_value_percentage_to_receive_after_fee / 100
 }
@@ -6555,8 +6637,11 @@ fn estimated_fees_from_inputs_and_outputs_count<CTX: crate::RskContextTr>(
 
     // rskj BridgeUtils.calculatePegoutTxSize: from RSKIP271, which every
     // network activates before anything reaches here, the sizer goes by the
-    // federation's format, segwit for a P2SH-P2WSH ERP federation.
-    let size = if format >= 4000 {
+    // federation's format, segwit for a P2SH-P2WSH ERP federation; from
+    // RSKIP378 one estimator sizes them all.
+    let size = if hardfork_cfg.has_rskip378(block_number) {
+        pegout_vsize_rskip378(&redeem_script, &fed_script, threshold, inputs_count, outputs_count)
+    } else if format >= 4000 {
         pegout_tx_size_segwit(&redeem_script, &fed_script, threshold, inputs_count, outputs_count)
     } else {
         pegout_tx_size_legacy(&redeem_script, &fed_script, threshold, inputs_count, outputs_count)
@@ -6635,6 +6720,7 @@ fn simulate_pegout_fee<CTX: crate::RskContextTr>(
         fee_per_kb,
         tx_version,
         is_segwit,
+        hardfork_cfg.has_rskip378(block_number),
     )?
     else {
         return Ok(None);
@@ -9162,12 +9248,12 @@ mod tests {
 
         // Post-RSKIP271: exact match against rskj's 2058.
         assert_eq!(
-            regular_pegout_tx_size(&redeem, threshold as u64, true, false),
+            regular_pegout_tx_size(&redeem, threshold as u64, true, false, false),
             2058
         );
 
         // Pre-RSKIP271: within 2% of the real-world 2076-byte tx.
-        let legacy = regular_pegout_tx_size(&redeem, threshold as u64, false, false) as i64;
+        let legacy = regular_pegout_tx_size(&redeem, threshold as u64, false, false, false) as i64;
         let orig = 2076i64;
         assert!(
             (orig - legacy).abs() as f64 <= orig as f64 * 0.02,
@@ -9185,7 +9271,7 @@ mod tests {
         let keys = genesis_federation_keys(&config);
         let threshold = keys.len() / 2 + 1;
         let redeem = build_federation_redeem_script(&keys, threshold);
-        let fee = require_funds_for_fee(&redeem, threshold as u64, 30_000, true, false, &config);
+        let fee = require_funds_for_fee(&redeem, threshold as u64, 30_000, true, false, false, &config);
         assert!(
             fee < config.minimum_pegout_tx_value,
             "require_funds_for_fee {fee} should be below {} so reason is LOW_AMOUNT",
@@ -9433,11 +9519,12 @@ mod tests {
         let utxos = [mk_utxo(1, 5_000_000), mk_utxo(2, 6_000_000)];
         let redeems_uniform: Vec<&[u8]> = vec![fly_a.as_slice(), fly_a.as_slice()];
         let multi =
-            build_flyover_empty_wallet_multi(&utxos, &redeems_uniform, &refund, 1000, 2, false)
+            build_flyover_empty_wallet_multi(&utxos, &redeems_uniform, &refund, 1000, 2, false, false)
                 .unwrap()
                 .expect("multi build");
         let single = crate::bridge::release_tx::build_empty_wallet_to(
             &utxos, &refund, &fly_a, 1000, 2, false,
+            false,
         )
         .unwrap()
         .expect("single build");
@@ -9453,7 +9540,7 @@ mod tests {
         // distinct content).
         let redeems_mixed: Vec<&[u8]> = vec![fly_a.as_slice(), fly_b.as_slice()];
         let mixed =
-            build_flyover_empty_wallet_multi(&utxos, &redeems_mixed, &refund, 1000, 2, false)
+            build_flyover_empty_wallet_multi(&utxos, &redeems_mixed, &refund, 1000, 2, false, false)
                 .unwrap()
                 .expect("mixed build");
         assert_eq!(mixed.tx.input.len(), 2);

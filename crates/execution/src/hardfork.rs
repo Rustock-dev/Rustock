@@ -1239,6 +1239,13 @@ impl RskHardforkConfig {
     pub fn has_rskip692(&self, block_number: u64) -> bool {
         self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
     }
+
+    /// RSKIP378: a release transaction the Bridge builds is refused when its
+    /// estimated virtual size is over 90,000 vbytes, and every release is
+    /// sized by the one segwit estimator (Cardamom1000).
+    pub fn has_rskip378(&self, block_number: u64) -> bool {
+        self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
+    }
 }
 
 fn upgrade_to_spec_id(upgrade: RskNetworkUpgrade) -> SpecId {
