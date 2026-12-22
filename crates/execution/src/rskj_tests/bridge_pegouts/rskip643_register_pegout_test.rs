@@ -391,7 +391,7 @@ fn rskip643_holds_a_coinbase_output_to_its_maturity() {
     assert_eq!(spendable(&[coinbase(UTXO_HEIGHT)], UTXO_HEIGHT + 98), 0);
     assert_eq!(spendable(&[coinbase(UTXO_HEIGHT)], UTXO_HEIGHT + 99), 1);
     // An ordinary output is spendable at the chain head itself.
-    assert_eq!(spendable(&[ordinary.clone()], UTXO_HEIGHT), 1);
+    assert_eq!(spendable(std::slice::from_ref(&ordinary), UTXO_HEIGHT), 1);
     // The immature coinbase is left out, the other kept.
     assert_eq!(
         spendable(&[ordinary.clone(), coinbase(UTXO_HEIGHT)], UTXO_HEIGHT),

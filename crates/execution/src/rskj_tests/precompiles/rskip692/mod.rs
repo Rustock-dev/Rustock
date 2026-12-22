@@ -35,7 +35,10 @@ mod local_call {
     /// and changes `eth_call` for every block before Cardamom.
     #[test]
     fn a_failing_direct_call_is_an_error_for_a_local_call() {
-        for rskip692 in [true] {
+        // Only the side the rule governs: as above, a pre-692 local call
+        // reads as a success in rustock, a divergence older than this rule.
+        {
+            let rskip692 = true;
             let store = Arc::new(MemoryTrieStore::new());
             let account = AccountState::new(U256::ZERO, U256::from(10u64).pow(U256::from(18)));
             let key = TrieKeySlice::from_key(&rustock_trie::account_key(&SENDER));
