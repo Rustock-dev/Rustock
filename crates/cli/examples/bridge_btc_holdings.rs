@@ -168,6 +168,9 @@ fn main() -> anyhow::Result<()> {
     let active_key = new_federation_utxos_key(&cfg, number);
     let active_raw = read_bridge_slot(&root, trie.as_ref(), active_key);
     let active = deserialize_utxo_list(&active_raw);
+    // The cell is one RLP list. A decoder that stops early on a tail it
+    // cannot read is silent, so the raw size is worth seeing beside the count.
+    println!("{active_key}: {} raw bytes -> {} UTXO(s)", active_raw.len(), active.len());
     let retiring = deserialize_utxo_list(&read_bridge_slot(
         &root,
         trie.as_ref(),
