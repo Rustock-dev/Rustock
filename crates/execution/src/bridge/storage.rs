@@ -700,6 +700,55 @@ pub fn store_federation_utxos<CTX: crate::RskContextTr>(
     bridge_store_bytes_named(ctx, key, &data);
 }
 
+/// rskj `FederationStorageIndexKey.FEDERATIONS_PENDING_BTC_UTXOS_KEY`: the
+/// base of the per-transaction index RSKIP643 writes a release's own outputs
+/// to, keyed `federationsPendingBtcUTXOs-<txid>` where `<txid>` is the
+/// display-order hex of the release's hash (`Sha256Hash.toString()`).
+pub const FEDERATIONS_PENDING_BTC_UTXOS_KEY: &str = "federationsPendingBtcUTXOs";
+
+/// The cell the pending outputs of the release `btc_txid` live in.
+///
+/// `btc_txid` is the hash in DISPLAY order, as bitcoinj's
+/// `BtcTransaction.getHash().getBytes()` gives it and as
+/// [`BridgeUtxo::tx_hash`] holds it; rskj keys the cell by
+/// `Sha256Hash.toString()`, which hex-encodes those same bytes without
+/// reversing them (see `tx::set_coinbase_information`).
+pub fn federations_pending_utxos_key(btc_txid: &[u8; 32]) -> U256 {
+    compound_key(
+        FEDERATIONS_PENDING_BTC_UTXOS_KEY,
+        "-",
+        &alloy_primitives::hex::encode(btc_txid),
+    )
+}
+
+/// The outputs of the release `btc_txid` that are waiting to be credited
+/// (rskj `getFederationsPendingBtcUTXOs`). An absent or empty entry is "no
+/// such release": rskj never stores an empty list.
+pub fn load_federations_pending_utxos<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    btc_txid: &[u8; 32],
+) -> Vec<BridgeUtxo> {
+    let data = bridge_load_raw(ctx, federations_pending_utxos_key(btc_txid)).unwrap_or_default();
+    deserialize_utxo_list(&data)
+}
+
+/// Records the outputs of the release `btc_txid` (rskj
+/// `setFederationsPendingBtcUTXOs`), or clears them with an empty list
+/// (`removeFederationsPendingBtcUTXOs`, which saves a null and so writes
+/// nothing).
+pub fn store_federations_pending_utxos<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    btc_txid: &[u8; 32],
+    utxos: &[BridgeUtxo],
+) {
+    let key = federations_pending_utxos_key(btc_txid);
+    if utxos.is_empty() {
+        bridge_store_raw(ctx, key, None);
+        return;
+    }
+    bridge_store_raw(ctx, key, Some(serialize_utxo_list(utxos)));
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

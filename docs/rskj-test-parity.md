@@ -452,3 +452,58 @@ Beyond rskj: `the_largest_migration_rskip455_allows_fits_inside_rskip378s_ceilin
 and `rskip378_leaves_a_fifty_output_migration_a_hundred_and_eighty_inputs`
 check the new cap against the ceiling the same fork brings — see
 `cardamom-spec-vs-rskj.md`.
+
+## co.rsk.peg.BridgeSupportRegisterPegoutTransactionTest and the rest of RSKIP643 (Cardamom)
+
+RSKIP643 touches five rskj test classes. `BridgeSupportRegisterPegoutTransactionTest`
+is new and whole (31 cases); the other four grow nests around an existing
+subject — `BridgeUtilsTest.SpendWalletCoinbaseMaturity` (7),
+`BridgeSupportFlyoverTest`'s two event nests (18),
+`BridgeSupportRegisterBtcTransactionTest`'s index nests, and the SVP and
+batch-pegout cases in `BridgeSupportSvpTest` and `BridgeSupportReleaseBtcTest`.
+
+The ports are in `rskip643_register_pegout_test.rs` (13), the
+`flyover_utxos_registered` module of `bridge_support_flyover_test.rs` (5) and
+two payload-layout tests in `bridge::events`. They take one case per
+behaviour the rule decides rather than the whole cross-product, each at
+mainnet's vetiver900 and cardamom1000 where the rule is what changes.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| registerPegoutTransaction_withPegoutWithChangeToActiveFed_shouldRegisterChangeInActiveFed | covered | `a_releases_change_is_credited_to_the_active_federation` |
+| ...withPegoutToActiveFed_afterChangingToRetiringFed_shouldRegisterChangeInRetiringFed | covered | `change_paying_a_federation_that_has_since_retired_is_credited_there` |
+| ...withActiveAndRetiringFedsSharingScript_shouldRegisterChangeOnlyInActiveFed | covered | `a_script_both_federations_answer_to_is_credited_only_to_the_active_one` |
+| ...withPegoutWithMultipleRequests_shouldRegisterChangeInActiveFed | covered | `a_batch_paying_several_users_credits_its_one_change_output` |
+| ...withNoPendingUtxosForTxId_shouldNotRegister | covered | `a_hash_the_bridge_never_recorded_is_not_registered` |
+| ...withPegin_shouldNotRegister / withFlyoverPegin_shouldNotRegister / withCoinbaseToActiveFed_shouldNotRegister / withUnknownTx_shouldNotRegister | covered | same: none of them is in the index, which is the only thing the method consults |
+| ...withPegoutCreatedForVetiver_shouldNotRegister | covered | `a_release_built_before_the_rule_is_not_in_the_index` |
+| ...withPegoutWithoutChange_shouldNotRegister | covered | `a_release_without_change_is_not_recorded` |
+| ...withPegoutWithMaximumInputsAndOutputs_shouldRegisterChangeInActiveFed | gap | the input and output caps are pinned by the RSKIP378 and RSKIP455 ports; the crediting path does not vary with them |
+| ...withPegoutWithChangeBelowMinimumPeginValue_shouldRegisterChangeInActiveFed | gap | the minimum peg-in value is not consulted on this path at all |
+| ...withMigrationWithOneOutput / WithFixedValueOutputs / WithEvenlyDistributedOutputs_shouldRegisterMigratedUtxosInActiveFed (3) | gap | the three output shapes are `migration_output_values`, pinned whole by the RSKIP455 port; each is then one more entry in the same index |
+| ...withPegoutAlreadyProcessed_shouldNotRegisterAgain | covered | `a_release_is_registered_once` |
+| ...withPegoutAlreadyRegisteredThroughRegisterBtcTransaction_shouldNotRegisterAgain | covered | `register_btc_transaction_credits_a_recorded_release_from_the_index` followed by the same guard |
+| ...withSvpFundTx_whileSvpIsOngoing_shouldNotRegister | covered | `the_unsigned_svp_fund_transaction_cannot_be_registered_by_hash` |
+| ...withSvpSpendTx_whileSvpIsOngoing_shouldNotRegister | gap | the SVP spend transaction never goes through `settleReleaseRequest`, so it is never indexed and the method's first guard turns it away; not asserted |
+| ...withSvpFundTx_afterSvpProcessedFinished_shouldRegisterChangeInActiveFed | covered | the second half of `the_unsigned_svp_fund_transaction_cannot_be_registered_by_hash`: with the cell cleared, the same call registers |
+| ...withPegoutTx_whileSvpIsOngoing_shouldRegisterChangeInActiveFed | gap | an ongoing SVP does not enter this path |
+| ...withNegativeHeight / withNotEnoughConfirmations / withHeightOfOtherBlock / withHeightAboveBestChainHeight / withPmtNotContainingTxId / withWtxid_shouldNotRegister (6) | covered | `a_proof_that_does_not_stand_registers_nothing` over `Proof::{AnotherTransaction, ShortOfConfirmations}`; the validations themselves are the `registerBtcTransaction` ones, ported in `bridge_support_register_btc_transaction_test.rs` |
+| ...withExactlyMinimumConfirmations_shouldRegisterChangeInActiveFed | covered | `Proof::Itself` in the same test |
+| ...withPmtOfUnexpectedSize / withMalformedPmt_shouldThrowBridgeIllegalArgumentException (2) | covered | the same `Invalid::Thrown` path as `registerBtcTransaction`, ported there |
+| ...withHeightTooDeepToSearch_shouldThrowBlockStoreException | gap | rustock's block store answers `None` rather than throwing; the depth limit is pinned in the `registerBtcTransaction` port |
+| BridgeUtilsTest.SpendWalletCoinbaseMaturity (7) | covered | `rskip643_holds_a_coinbase_output_to_its_maturity`, all seven cases including both pre-rule ones |
+| BridgeSupportReleaseBtcTest.updateCollections_preRSKIP643_withCoinbaseUtxo_shouldNotCreatePegout | covered | same, as the selection rule the builders apply |
+| ...updateCollections_postRSKIP643_withCoinbaseUtxoRegisteredBeforeActivation_shouldCreatePegoutSpendingIt | covered | same (the height-zero case) |
+| ...updateCollections_preRSKIP643_shouldNotReadBtcChainHead | gap | rustock reads the stored chain head unconditionally and substitutes `Integer.MAX_VALUE` below the rule, so there is no read to count |
+| ...processPegoutsInBatch_withoutChange_afterRSKIP643_shouldSettleReleaseWithoutStoringFederationsPendingBtcUTXOs | covered | `a_release_without_change_is_not_recorded` |
+| BridgeSupportFlyoverTest: saveFlyover{Active,Retiring}FederationDataInStorage × {after, multipleUtxos, emptyUtxos, before} + ActiveAndRetiring (9) | covered | `a_flyover_peg_in_to_the_active_federation_is_logged`, `before_the_rule_...`, `a_flyover_peg_in_to_both_federations_logs_one_event_for_each`, `a_federation_credited_nothing_is_not_logged` |
+| ...registerFlyoverBtcTransaction_* event cases (9) | partly | `the_event_carries_every_output_the_federation_was_paid_and_no_other` covers the mixed-outputs case; the below-minimum and over-the-cap refusals are pinned by the RSKIP293/305 ports, which already assert that nothing is credited |
+| BridgeSupportRegisterBtcTransactionTest RSKIP643 nests (9 sites) | covered | `register_btc_transaction_credits_a_recorded_release_from_the_index`, `a_release_built_before_the_rule_is_not_in_the_index`, `rskip643_stamps_a_credited_utxo_with_its_bitcoin_height` |
+| BridgeSupportSvpTest RSKIP643 sites (5) | partly | the fund tx's exception is covered; the fund tx created before the rule and registered after it is a gap |
+| BridgeTest.registerPegoutTransaction_beforeRSKIP643_shouldThrowVMException | covered | the per-fork method sets in `bridge::mod`'s `method_table` tests, which name the method as Cardamom's addition |
+| federation.FederationChangeIT.changeFederation_success | gap | a single end-to-end integration test covering the whole federation change — pending federation, SVP, migration, registration — with no rustock equivalent at that scale |
+
+Beyond rskj: `utxos_registered_layout` and
+`flyover_utxos_registered_carries_the_derivation_hash_in_the_head` pin the
+ABI payload byte for byte, including the shortest-form `VarInt` encodings
+(`0xfd`, `0xfe`, `0xff`) of the values and output indexes.

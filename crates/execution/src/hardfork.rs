@@ -1254,6 +1254,15 @@ impl RskHardforkConfig {
     pub fn has_rskip455(&self, block_number: u64) -> bool {
         self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
     }
+
+    /// RSKIP643: the Bridge records the outputs a release pays back to a live
+    /// federation under the release's own txid, `registerPegoutTransaction`
+    /// credits them from a proof of the hash alone, every credited UTXO keeps
+    /// the Bitcoin height that confirmed it, and a spend wallet holds a
+    /// coinbase output to its maturity (Cardamom1000).
+    pub fn has_rskip643(&self, block_number: u64) -> bool {
+        self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
+    }
 }
 
 fn upgrade_to_spec_id(upgrade: RskNetworkUpgrade) -> SpecId {

@@ -244,10 +244,15 @@ fn registered(
 
 const LEFT_ALONE: (bool, bool, usize, usize) = (true, false, 0, 0);
 
-/// A peg-out or a migration: marked processed with no event, keeping
-/// `utxos` outputs to the active federation.
+/// A peg-out or a migration: marked processed, keeping `utxos` outputs to
+/// the active federation.
+///
+/// From RSKIP643 (cardamom1000) each credit of a federation's UTXO set logs
+/// `utxos_registered`, and these ports run a ladder with every upgrade on,
+/// so a peg-out that pays the federation back logs one. rskj's own class
+/// predates the rule and asserts only the classification.
 fn moved(utxos: usize) -> (bool, bool, usize, usize) {
-    (true, true, 0, utxos)
+    (true, true, usize::from(utxos > 0), utxos)
 }
 
 /// Whether the transaction was taken and marked processed, as a peg-in is,
@@ -320,7 +325,12 @@ fn before_rskip201_a_spend_of_the_federation_is_a_pegout_where_its_members_sign(
     };
     let cfg = regtest(Some(RskNetworkUpgrade::Iris300));
     let by_members = signed(paying_it_back(), &active.redeem, &[&[1], &[3]], false);
-    assert_eq!(registered(&cfg, &active, None, None, &by_members), moved(1));
+    // This ladder ends at iris300, so the peg-out logs nothing:
+    // `utxos_registered` arrives with RSKIP643, which [`moved`] expects.
+    assert_eq!(
+        registered(&cfg, &active, None, None, &by_members),
+        (true, true, 0, 1)
+    );
     let unsigned = registered(&cfg, &active, None, None, &paying_it_back());
     assert!(taken(unsigned) && unsigned.2 > 0);
 }

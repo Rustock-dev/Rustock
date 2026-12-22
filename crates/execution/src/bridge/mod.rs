@@ -204,6 +204,8 @@ fn method_enabled(name: &str) -> BridgeMethodEnabled {
         | "getStateForSvpClient" => Since(Lovell700),
         // RSKIP540
         "getEstimatedFeesForPegOutAmount" => Since(Vetiver900),
+        // RSKIP643 (cardamom1000)
+        "registerPegoutTransaction" => Rule(RskHardforkConfig::has_rskip643),
         _ => Always,
     }
 }
@@ -333,6 +335,9 @@ fn build_method_table() -> Vec<BridgeMethodInfo> {
         ("receiveHeaders",              "receiveHeaders(bytes[])",                                   InputDependent, TransactionCallable),
         ("receiveHeader",               "receiveHeader(bytes)",                                      Fixed(10600), TransactionCallable),
         ("registerBtcTransaction",      "registerBtcTransaction(bytes,int256,bytes)",                Fixed(22000), TransactionCallable),
+        // RSKIP643 (cardamom1000): the same fixed cost as the method it
+        // stands beside, which the RSKIP does not give but rskj does.
+        ("registerPegoutTransaction",   "registerPegoutTransaction(bytes32,int256,bytes)",           Fixed(22000), TransactionCallable),
         ("releaseBtc",                  "releaseBtc()",                                              Fixed(23000), TransactionCallable),
         ("removeLockWhitelistAddress",  "removeLockWhitelistAddress(string)",                        Fixed(24000), TransactionCallable),
         ("rollbackFederation",          "rollbackFederation()",                                      Fixed(12000), TransactionCallable),
@@ -1062,6 +1067,7 @@ fn execute_method<CTX: crate::RskContextTr>(
 
         // Phase 4: Peg-in
         "registerBtcTransaction" => peg::register_btc_transaction(ctx, args, gas_cost, config, hardfork_cfg, tx_ctx),
+        "registerPegoutTransaction" => peg::register_pegout_transaction(ctx, args, gas_cost, config, hardfork_cfg, tx_ctx),
         "registerFastBridgeBtcTransaction" => peg::register_fast_bridge_btc_transaction(ctx, args, gas_cost, config, hardfork_cfg, tx_ctx, caller, call_depth),
 
         // Phase 5: Peg-out
@@ -1250,17 +1256,18 @@ mod tests {
     }
 
     #[test]
-    fn method_table_has_83_entries() {
+    fn method_table_has_84_entries() {
         // 69 pre-vetiver methods + getEstimatedFeesForPegOutAmount (RSKIP540)
         // + the seven union bridge methods (RSKIP502, reed810) + its six
         // event methods (RSKIP529, reed810): BridgeMethods of rskj's release
-        // VETIVER-9.0.4, whole.
-        assert_eq!(BRIDGE_METHODS.len(), 83);
+        // VETIVER-9.0.4, whole. Cardamom adds registerPegoutTransaction
+        // (RSKIP643).
+        assert_eq!(BRIDGE_METHODS.len(), 84);
     }
 
     #[test]
-    fn selector_map_has_83_entries() {
-        assert_eq!(BRIDGE_SELECTOR_MAP.len(), 83);
+    fn selector_map_has_84_entries() {
+        assert_eq!(BRIDGE_SELECTOR_MAP.len(), 84);
     }
 
     #[test]
@@ -1479,10 +1486,10 @@ mod tests {
             .filter(|m| m.permission == BridgePermission::TransactionCallable)
             .count();
         assert_eq!(
-            count, 45,
+            count, 46,
             "31 pre-vetiver methods with fixedPermission(false), \
-             getEstimatedFeesForPegOutAmount, the seven union bridge methods \
-             and its six event methods"
+             getEstimatedFeesForPegOutAmount, the seven union bridge methods, \
+             its six event methods and registerPegoutTransaction (RSKIP643)"
         );
     }
 
