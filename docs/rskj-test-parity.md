@@ -450,8 +450,9 @@ P2SH-P2WSH federation and the same 8,000-satoshi fee per kilobyte as rskj.
 
 Beyond rskj: `the_largest_migration_rskip455_allows_fits_inside_rskip378s_ceiling`
 and `rskip378_leaves_a_fifty_output_migration_a_hundred_and_eighty_inputs`
-check the new cap against the ceiling the same fork brings — see
-`cardamom-spec-vs-rskj.md`.
+check the new cap against the ceiling the same fork brings: the stated
+margin of 49 inputs is really 30, which is a finding for the rskj
+developers rather than a defect here.
 
 ## co.rsk.peg.BridgeSupportRegisterPegoutTransactionTest and the rest of RSKIP643 (Cardamom)
 
