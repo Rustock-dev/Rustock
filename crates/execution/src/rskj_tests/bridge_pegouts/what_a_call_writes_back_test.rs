@@ -41,6 +41,7 @@ fn regtest_with_wasabi_at(block: u64) -> Bridge {
         Reed800,
         Reed810,
         Vetiver900,
+        Cardamom1000,
     ]
     .into_iter()
     .fold(RskHardforkConfig::rskj_regtest(), |cfg, upgrade| {

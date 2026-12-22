@@ -10483,14 +10483,15 @@ mod tests {
     /// RSKj's regtest with every network upgrade after `last` taken off its
     /// ladder.
     fn rskj_regtest_until(last: crate::hardfork::RskNetworkUpgrade) -> RskHardforkConfig {
-        use crate::hardfork::RskNetworkUpgrade::*;
-        [
-            Orchid, Wasabi100, TwoToThree, Papyrus200, Iris300, Hop400, Fingerroot500,
-            Arrowhead600, Arrowhead631, Lovell700, Reed800, Reed810, Vetiver900,
-        ]
-        .into_iter()
-        .filter(|upgrade| *upgrade > last)
-        .fold(RskHardforkConfig::rskj_regtest(), |cfg, upgrade| cfg.with_hardfork(upgrade, None))
+        // From the ladder's own list, not a copy of it. A copy goes stale the
+        // moment a rung is added: cardamom1000 stayed at block 0 under a
+        // chain asked to end at lovell700, and every rule above it stayed on.
+        crate::hardfork::RskNetworkUpgrade::SCHEDULED
+            .into_iter()
+            .filter(|upgrade| *upgrade > last)
+            .fold(RskHardforkConfig::rskj_regtest(), |cfg, upgrade| {
+                cfg.with_hardfork(upgrade, None)
+            })
     }
 
     /// A native P2WPKH input: nothing in its scriptSig, from which rskj can
@@ -11211,6 +11212,7 @@ mod tests {
         assert_eq!(registered(&tx, 349, None, None), (true, false, 0, 0));
         assert_eq!(registered(&tx, 350, None, None), (true, false, 2, 0));
         let marking = RskHardforkConfig::rskj_regtest()
+            .with_hardfork(crate::hardfork::RskNetworkUpgrade::Cardamom1000, None)
             .with_hardfork(crate::hardfork::RskNetworkUpgrade::Vetiver900, None);
         assert!(should_mark_rejected_pegin_as_processed(&marking, 10));
         let marked = |height| outcome(&mut regtest_bridge_with(&tx), &tx, height, &marking);
