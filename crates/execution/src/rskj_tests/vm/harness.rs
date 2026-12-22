@@ -163,6 +163,8 @@ pub(crate) struct Chain {
     root: TrieNode,
     /// The next block's number.
     pub(crate) number: u64,
+    /// The next block's gas limit.
+    pub(crate) gas_limit: u64,
     blocks: Arc<BlockStore>,
     _blocks: tempfile::TempDir,
 }
@@ -176,6 +178,7 @@ impl Chain {
             store: Arc::new(MemoryTrieStore::new()),
             root: TrieNode::empty(),
             number,
+            gas_limit: 6_800_000,
             blocks,
             _blocks: folder,
         }
@@ -221,7 +224,7 @@ impl Chain {
             extension_data: None,
             difficulty: U256::from(1_000_000),
             number: self.number,
-            gas_limit: U256::from(6_800_000),
+            gas_limit: U256::from(self.gas_limit),
             gas_used: 0,
             timestamp: 1_700_000_000,
             extra_data: Bytes::new(),
@@ -323,6 +326,11 @@ impl Chain {
     /// Runs `transaction` from `sender`, alone in the next block.
     pub(crate) fn run(&mut self, sender: Address, transaction: Transaction) -> TxExecutionResult {
         self.block(&[(transaction, sender)]).tx_results.remove(0)
+    }
+
+    /// The state root the chain stands at.
+    pub(crate) fn state_root(&self) -> B256 {
+        self.root.compute_hash(self.store.as_ref())
     }
 
     /// The account at `address`, where there is one.

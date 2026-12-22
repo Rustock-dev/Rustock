@@ -5665,7 +5665,15 @@ fn setup_state_of_scenario(
         .put_total_difficulty(hash, U256::from(1))
         .unwrap();
 
-    let mut config = RskHardforkConfig::rskj_regtest();
+    // `testdata/rskj_local_calls.txt` was recorded by an rskj release that
+    // predates Cardamom, so the ladder these scenarios run on stops below
+    // it. rskj's `regtest.conf` schedules cardamom1000 at block 0 today, and
+    // `rskj_regtest` follows it; re-recording the file against a Cardamom
+    // release is what would lift this. RSKIP692 is the rule that shows: an
+    // estimate of a failing direct call to a precompiled contract answers
+    // the cap below it, and is an error above it.
+    let mut config = RskHardforkConfig::rskj_regtest()
+        .with_hardfork(rustock_execution::hardfork::RskNetworkUpgrade::Cardamom1000, None);
     if name.ends_with("-before-rskip136") {
         config = config.with_consensus_rule(ConsensusRule::Rskip136, None);
     }

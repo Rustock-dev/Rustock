@@ -6,3 +6,4 @@ mod harness;
 mod precompiled_contract_address_tests;
 mod precompiled_contract_test;
 mod program_test;
+mod rskip692;

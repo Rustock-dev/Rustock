@@ -165,6 +165,9 @@ pub struct RawStorage {
     reverted: Vec<RawWrite>,
     /// Read-through to the parent block's state.
     reader: Option<(Arc<dyn TrieStore>, TrieNode)>,
+    /// The transaction running is a direct call to a precompiled contract
+    /// that RSKIP692 halts ([`RawStorage::note_rskip692_halt`]).
+    rskip692_halt: bool,
 }
 
 impl RawStorage {
@@ -264,18 +267,36 @@ impl RawStorage {
     /// Mark the start of a transaction.
     pub fn begin_tx(&mut self) {
         debug_assert!(self.pending.is_empty());
+        self.rskip692_halt = false;
         self.tx_start = self.committed.len();
         self.kept.clear();
         self.kept_committed = 0;
         self.reverted.clear();
     }
 
+    /// The transaction running is a direct call to a precompiled contract
+    /// that RSKIP692 halts, so [`RawStorage::discard_tx`] takes its kept
+    /// writes too.
+    ///
+    /// A kept write is one rskj's precompiled contract makes straight into
+    /// the repository rather than into the call's own track -- the BTC block
+    /// store is the one that does it -- and `TransactionExecutor.go` commits
+    /// the transaction's track however the call ends, so before RSKIP692
+    /// such a write outlives the failure. From RSKIP692 the failing direct
+    /// call rolls that track back (`cacheTrack.rollback()`), and nothing the
+    /// precompiled contract wrote survives.
+    pub fn note_rskip692_halt(&mut self) {
+        self.rskip692_halt = true;
+    }
+
     /// Revert every write of the current transaction (tx failed), but its
-    /// kept ones.
+    /// kept ones -- and those too for a transaction RSKIP692 halts.
     pub fn discard_tx(&mut self) {
         self.committed.truncate(self.tx_start);
         self.pending.clear();
-        self.committed.extend_from_slice(&self.kept);
+        if !self.rskip692_halt {
+            self.committed.extend_from_slice(&self.kept);
+        }
         self.kept_committed = self.kept.len();
         self.reverted.clear();
     }

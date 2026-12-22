@@ -78,6 +78,7 @@ pub const MAINNET_ACTIVATIONS: &[(u64, RskNetworkUpgrade)] = &[
     (8_052_200, RskNetworkUpgrade::Reed800),
     // reed810 = -1 on mainnet (testnet-only); vetiver900 skips over it.
     (8_804_200, RskNetworkUpgrade::Vetiver900),
+    (9_583_600, RskNetworkUpgrade::Cardamom1000),
 ];
 
 /// Testnet activation heights.
@@ -101,6 +102,7 @@ pub const TESTNET_ACTIVATIONS: &[(u64, RskNetworkUpgrade)] = &[
     (6_835_700, RskNetworkUpgrade::Reed800),
     (7_139_600, RskNetworkUpgrade::Reed810),
     (7_604_200, RskNetworkUpgrade::Vetiver900),
+    (8_479_600, RskNetworkUpgrade::Cardamom1000),
 ];
 
 /// A consensus rule rskj can schedule apart from the upgrade that carries it
@@ -270,8 +272,8 @@ impl RskHardforkConfig {
     /// RSKIP144, RSKIP351 and RSKIP535 from block 1, so blocks run as their
     /// sublists from there; and `afterBridgeSync` never, so the federators'
     /// and authorizers' Bridge transactions stay free. A chain started from
-    /// an rskj genesis file runs on it. `regtest.conf` leaves `tbd1000`, the
-    /// upgrade for RSKIP559, unscheduled, and this ladder doesn't model it.
+    /// an rskj genesis file runs on it. `regtest.conf` schedules cardamom1000
+    /// at block 0 too.
     pub fn rskj_regtest() -> Self {
         Self {
             activations: Self::from_genesis_without(&[RskNetworkUpgrade::Arrowhead631]),
@@ -307,7 +309,7 @@ impl RskHardforkConfig {
         Self {
             activations: vec![
                 (0, RskNetworkUpgrade::Arrowhead631),
-                (0, RskNetworkUpgrade::Vetiver900),
+                (0, RskNetworkUpgrade::Cardamom1000),
             ],
             chain_id,
             rule_overrides: vec![(ConsensusRule::Rskip536, Some(0))],
@@ -1222,6 +1224,21 @@ impl RskHardforkConfig {
     pub fn has_rskip552(&self, block_number: u64) -> bool {
         self.active_upgrade(block_number) >= RskNetworkUpgrade::Vetiver900
     }
+
+    /// RSKIP692: a failing direct call to a precompile is an exceptional halt
+    /// (Cardamom1000).
+    ///
+    /// Before it, such a call reports **success**: rskj's receipt is status 1
+    /// and keeps the log the precompile wrote before it failed
+    /// (`FailingPrecompileDirectCallTest.assertLogRecordedOnlyBeforeActivation`).
+    /// From it, the status is 0, the gas limit is consumed before refunds, and
+    /// the state the precompile changed and the logs it wrote are discarded.
+    ///
+    /// Only the direct-call path: a precompile a contract called is RSKIP197's
+    /// business and does not change.
+    pub fn has_rskip692(&self, block_number: u64) -> bool {
+        self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
+    }
 }
 
 fn upgrade_to_spec_id(upgrade: RskNetworkUpgrade) -> SpecId {
@@ -1374,6 +1391,7 @@ mod tests {
             (7_338_024, RskNetworkUpgrade::Lovell700),
             (8_052_200, RskNetworkUpgrade::Reed800),
             (8_804_200, RskNetworkUpgrade::Vetiver900),
+            (9_583_600, RskNetworkUpgrade::Cardamom1000),
         ] {
             assert!(
                 m.active_upgrade(height) >= upgrade,
@@ -1400,6 +1418,7 @@ mod tests {
             (6_835_700, RskNetworkUpgrade::Reed800),
             (7_139_600, RskNetworkUpgrade::Reed810),
             (7_604_200, RskNetworkUpgrade::Vetiver900),
+            (8_479_600, RskNetworkUpgrade::Cardamom1000),
         ] {
             assert!(
                 t.active_upgrade(height) >= upgrade,
@@ -1412,7 +1431,7 @@ mod tests {
             );
         }
         // arrowhead631 = -1 on testnet: the ladder must never report it.
-        assert!(t.active_upgrade(u64::MAX) >= RskNetworkUpgrade::Vetiver900);
+        assert!(t.active_upgrade(u64::MAX) >= RskNetworkUpgrade::Cardamom1000);
     }
     use super::*;
 
@@ -1942,9 +1961,22 @@ mod override_tests {
             RskNetworkUpgrade::Cardamom1000,
             "rskj's regtest has it from block 0"
         );
-        // Unscheduled on mainnet, as rskj's main.conf leaves it at -1.
+        // Scheduled on both public networks: main.conf has cardamom1000 at
+        // 9,583,600 and testnet.conf at 8,479,600.
+        assert_eq!(
+            RskHardforkConfig::mainnet().activation_height(RskNetworkUpgrade::Cardamom1000),
+            Some(9_583_600)
+        );
+        assert_eq!(
+            RskHardforkConfig::testnet().activation_height(RskNetworkUpgrade::Cardamom1000),
+            Some(8_479_600)
+        );
         assert_ne!(
-            RskHardforkConfig::mainnet().active_upgrade(u64::MAX),
+            RskHardforkConfig::mainnet().active_upgrade(9_583_599),
+            RskNetworkUpgrade::Cardamom1000
+        );
+        assert_eq!(
+            RskHardforkConfig::mainnet().active_upgrade(9_583_600),
             RskNetworkUpgrade::Cardamom1000
         );
     }
@@ -2180,4 +2212,21 @@ mod rskj_schedule_tests {
             assert_eq!(by_name.spec_id(n), built_in.spec_id(n), "#{n}");
         }
     }
+}
+
+/// Every upgrade up to the one before Cardamom.
+///
+/// RSKIP692 turns a failing direct call to a precompile into an
+/// exceptional halt, which rewrites what the invisible exception and the
+/// native contracts' throws look like from outside. A test that
+/// characterises one of those pre-692 readings says so by asking for this
+/// ladder rather than for `all_active`.
+#[cfg(test)]
+pub(crate) fn all_active_before_cardamom(chain_id: u64) -> RskHardforkConfig {
+    RskHardforkConfig::all_active(chain_id)
+        .with_hardfork(RskNetworkUpgrade::Cardamom1000, None)
+        // `all_active` carries one rung, the top one, and reading it is
+        // ordinal: dropping Cardamom would leave Arrowhead631 and with it
+        // every upgrade between the two. Vetiver900 takes its place.
+        .with_hardfork(RskNetworkUpgrade::Vetiver900, Some(0))
 }

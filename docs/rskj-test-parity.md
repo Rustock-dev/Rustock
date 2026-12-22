@@ -339,3 +339,44 @@ Paths: rskj = `rsk-clients-lab/clients/rskj/rskj-core`, rustock = `rsk-clients-l
 | TxValidatorNotRemascTxValidatorTest.commonTx | covered | every admitted tx, e.g. `test_add_pending_transaction` (txpool.rs:1335) | |
 | EthereumImplTest.getGasPrice_returns_GasPriceTrackerValue_when_feeMarketWorking_is_true | covered | `test_eth_gas_price_uses_the_tracker` (crates/rpc/src/tests.rs:3546); impl `eth_gas_price` crates/rpc/src/eth.rs:95-110 | |
 | EthereumImplTest.getGasPrice_returns_correctedBestBlockValue_when_feeMarketWorking_is_false | covered | `test_eth_gas_price_returns_corrected_best_block_value_when_fee_market_is_not_working` (tests.rs:3561) plus `corrected_minimum_gas_price_truncates_like_rskj` (:3575); multiplier 1.1 const at eth.rs:114 (rskj test uses 1.2 via config; rustock hard-codes rskj's default, not configurable) | |
+
+## co.rsk.core.bc.transactionexecutor — RSKIP692 (Cardamom)
+
+rskj at 37db57eaf (PR #3833). The RSKIP carries eleven test vectors; the ports
+are in `crates/execution/src/rskj_tests/precompiles/rskip692/`.
+
+rskj's tests inject a test-only `FailingTestPrecompile` into the
+precompiled-contract set. rustock has no such hook and needs none for most of
+them: rskj's own cases send `0xdeadbeef` to the Bridge, which matches no
+method, declares 23,000 gas and then throws — a real failing direct call.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| PrecompiledContractExceptionActivationTest.bridgeCallThatThrowsBehavesPerActivation (vector 1) | covered | `a_bridge_call_that_throws_behaves_per_activation` |
+| PrecompiledContractExceptionActivationTest.directCallWithInsufficientGasChargesGasLimitRegardlessOfActivation (vector 8) | covered | `a_direct_call_without_enough_gas_charges_the_limit_either_way` |
+| PrecompiledContractExceptionActivationTest.invalidOpcodeChargesFullGasLimitRegardlessOfActivation (vector 3) | covered | `an_invalid_opcode_charges_the_full_limit_either_way` |
+| PrecompiledContractExceptionActivationTest.outOfGasLoopChargesFullGasLimitRegardlessOfActivation | covered | `an_out_of_gas_loop_charges_the_full_limit_either_way` |
+| PrecompiledContractExceptionActivationTest.revertReturnsUnusedGasRegardlessOfActivation (vector 4) | covered | `a_revert_returns_the_unused_gas_either_way` |
+| PrecompiledContractBlockGasTrackingTest.failedPrecompileGasAffectsWhetherNextTransactionFitsInBlock (vector 2) | covered | `the_gas_of_a_failed_precompile_decides_whether_the_next_transaction_fits` |
+| PrecompiledContractBlockGasTrackingTest.logOfFailedPrecompileCallIsInBlockBloomOnlyBeforeActivation (vector 6, block bloom) | gap | needs a precompiled contract that emits a log and then throws; no real one does, and rustock has no test-only precompile hook. The logs of a halted direct call are dropped with the frame's checkpoint, which `a_users_direct_remasc_call_halts_once_rskip692_is_in` and `a_direct_call_without_enough_gas_charges_the_limit_either_way` assert for the receipt |
+| FailingPrecompileDirectCallTest.storageWrittenBeforeFailureIsKeptOnlyBeforeActivation (vector 5) | covered | `a_transactions_own_bridge_call_keeps_the_btc_store_it_seeded_however_it_ends` (before) and `rskip692_discards_the_btc_store_a_failing_bridge_call_seeded` (from), both in `executor.rs` |
+| FailingPrecompileDirectCallTest.logEmittedBeforeFailureIsRecordedOnlyBeforeActivation (vector 6) | gap | same as the block-bloom row |
+| FailingPrecompileDirectCallTest.storageAndLogBeforeFailureAreKeptOnlyBeforeActivation (vector 7) | gap | same |
+| FailingPrecompileDirectCallTest.senderNonceAndFeeRemainAndValueStaysWithSender | covered | `a_direct_call_without_enough_gas_charges_the_limit_either_way` (nonce, balance), `transaction_fee_settlement_test` (fee) |
+| FailingPrecompileDirectCallTest.errorCodeOutputIsASuccessfulCall | not applicable | needs the test precompile's `RETURN_ERROR_CODE`; no real precompiled contract returns an error code and then matters here |
+| FailingPrecompileDirectCallTest.exceptionFromGasForDataPropagatesRegardlessOfActivation | covered | `blake2f_null_data_test` — rustock's `Outcome::Fatal` for a `getGasForData` that throws, which fails the block on either side |
+| FailingPrecompileDirectCallTest.jvmErrorFromExecutePropagatesRegardlessOfActivation | not applicable | a JVM `Error` has no Rust counterpart |
+| FailingPrecompileDirectCallTest.failedCallReportsErrorInTraceOnlyAfterActivation | gap | the trace's `error` field for a halted direct call is not asserted |
+| FailingPrecompileDirectCallTest.callWithInsufficientGasReportsOutOfGasInTrace | gap | same |
+| Rskip692BlockCrossingTest.failingBridgeCall_changesReceiptAndFeeAtActivation | covered | `a_failing_bridge_call_changes_receipt_and_fee_at_activation` |
+| Rskip692BlockCrossingTest.aNodeWithoutRskip692_rejectsTheActivationBlock | covered | `a_node_without_the_rule_reads_the_same_state_and_a_different_receipt` |
+| TransactionFeeSettlementTest.successWithRefundBelowTheCapReturnsTheRefund | covered | `a_success_with_a_refund_below_the_cap_returns_the_refund` |
+| TransactionFeeSettlementTest.successWithRefundAboveTheCapReturnsTheCappedRefund | covered | `a_success_with_a_refund_above_the_cap_returns_the_capped_refund` |
+| TransactionFeeSettlementTest.revertReturnsTheUnusedGas | covered | `a_revert_returns_the_unused_gas` |
+| TransactionFeeSettlementTest.exceptionalHaltChargesTheGasLimit | covered | `an_exceptional_halt_charges_the_gas_limit` |
+| TransactionFeeSettlementTest.failingPrecompileWithEnoughGasChargesTheGasLimit | covered | `a_failing_precompile_with_enough_gas_charges_the_gas_limit` |
+| TransactionFeeSettlementTest.precompileWithoutEnoughGasChargesTheGasLimit | covered | `a_precompile_without_enough_gas_charges_the_gas_limit` |
+| TransactionFeeSettlementTest.failedTransactionRejectsItsInternalTransactions | gap | rustock's execution result carries no internal-transaction list with a rejected flag; the list is a trace artefact there |
+| TransactionFeeSettlementTest.successfulTransactionKeepsItsInternalTransactions | gap | same |
+| RSKIP692 vectors 9 and 10 | not applicable | they need RSKIP545 (set-code transactions), which rustock does not implement |
+| RSKIP692 vector 11 (`eth_call`, `eth_estimateGas`) | partly covered | `a_failing_direct_call_is_an_error_for_a_local_call`, from activation only. Before it rustock answers a local failing direct call as a success where rskj reports the exception — a divergence older than this rule, in the RPC rather than in consensus |

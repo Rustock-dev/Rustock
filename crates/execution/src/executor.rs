@@ -2999,6 +2999,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{Bloom, Bytes, B256, U256};
     use rustock_trie::{MemoryTrieStore, TrieKeySlice, account_key, AccountState};
+    use crate::hardfork::all_active_before_cardamom;
 
     fn dummy_header(number: u64) -> Header {
         Header {
@@ -10131,7 +10132,7 @@ mod tests {
         };
 
         let executor = RskExecutor::new(
-            RskHardforkConfig::all_active(33),
+            all_active_before_cardamom(33),
             block_store,
         );
 
@@ -10159,6 +10160,71 @@ mod tests {
 
     /// Direct tx to Bridge precompile (0x01000006).
     /// Bridge stub charges 10,000 gas.
+    /// The same call once RSKIP692 (cardamom1000) is in: the throw is no
+    /// longer invisible. The receipt records failure, the whole limit is
+    /// consumed rather than the intrinsic cost alone, and the sender's fee is
+    /// unchanged -- it was already the full limit, which is what RSKIP692
+    /// makes visible on the receipt.
+    #[test]
+    fn a_users_direct_remasc_call_halts_once_rskip692_is_in() {
+        let store = Arc::new(MemoryTrieStore::new());
+        let root = TrieNode::empty();
+
+        let sender = Address::repeat_byte(0xAA);
+        let one_rbtc = U256::from(10u64).pow(U256::from(18));
+        let root = put_account(&root, store.as_ref(), &sender, 0, one_rbtc);
+
+        let block_store = Arc::new(
+            BlockStore::open(tempfile::tempdir().unwrap().path()).unwrap(),
+        );
+
+        let header = dummy_header(100);
+
+        let remasc_addr = crate::precompiles::REMASC_ADDR;
+
+        let tx = rustock_core::Transaction {
+            nonce: 0,
+            gas_price: U256::from(1_000),
+            gas_limit: U256::from(100_000),
+            to: Bytes::copy_from_slice(remasc_addr.as_slice()),
+            value: U256::ZERO,
+            input: Bytes::new(),
+            v: 0,
+            r: U256::ZERO,
+            s: U256::ZERO,
+            cached_rlp: None,
+        };
+
+        let executor = RskExecutor::new(
+            RskHardforkConfig::all_active(33),
+            block_store,
+        );
+
+        let result = executor
+            .execute_block(&header, &[(tx, sender)], &root, store)
+            .unwrap();
+
+        assert!(
+            !result.tx_results[0].success,
+            "RSKIP692: the failing direct call is an exceptional halt"
+        );
+        assert_eq!(
+            result.tx_results[0].gas_used, 100_000,
+            "an exceptional halt consumes the whole limit"
+        );
+        let remasc_state = result.state_changes.get(&remasc_addr).unwrap();
+        assert!(remasc_state.storage.is_empty(), "no REMASC storage writes");
+        assert!(result.tx_results[0].logs.is_empty(), "no logs survive the halt");
+        let full_fee = U256::from(100_000u64) * U256::from(1_000u64);
+        assert_eq!(
+            result.state_changes.get(&sender).unwrap().info.balance,
+            one_rbtc - full_fee,
+            "sender still pays for the full gas limit"
+        );
+        assert_eq!(remasc_state.info.balance, full_fee);
+        assert_eq!(result.paid_fees, full_fee);
+    }
+
     #[test]
     fn test_bridge_precompile_direct_call() {
         let store = Arc::new(MemoryTrieStore::new());
@@ -10613,7 +10679,7 @@ mod tests {
             cached_rlp: None,
         };
 
-        let executor = RskExecutor::new(RskHardforkConfig::all_active(33), block_store);
+        let executor = RskExecutor::new(all_active_before_cardamom(33), block_store);
 
         let result = executor
             .execute_tx(&header, &tx, sender, &root, store)
@@ -10951,7 +11017,7 @@ mod tests {
 
         let input = extract_public_key_call(b"this-is-not-an-xpub");
         let result = execute_alone(
-            RskHardforkConfig::all_active(33),
+            all_active_before_cardamom(33),
             8_000_000,
             hd_wallet,
             value,
@@ -10992,7 +11058,7 @@ mod tests {
 
         let input = extract_public_key_call(XPUB.as_bytes());
         let result = execute_alone(
-            RskHardforkConfig::all_active(33),
+            all_active_before_cardamom(33),
             8_000_000,
             hd_wallet,
             value,
@@ -11360,7 +11426,7 @@ mod tests {
         // and the index entry's, after its one transaction to the Bridge.
         let written = |input: &[u8], gas_limit: u64| {
             let result = execute_alone(
-                RskHardforkConfig::all_active(33),
+                all_active_before_cardamom(33),
                 8_000_000,
                 bridge,
                 U256::ZERO,
@@ -11416,6 +11482,105 @@ mod tests {
         ]));
         let short = intrinsic_gas(&input, 68) + 1_000;
         assert_eq!(written(&input, short), (false, seeded));
+
+        let input = crate::abi::selector("getBtcBlockchainBestChainHeight()").to_vec();
+        let all = vec![Some(stored.clone()), Some(stored), Some(indexed)];
+        assert_eq!(written(&input, 1_000_000), (true, all));
+    }
+
+    /// A transaction's own call to the Bridge that can't pay what its
+    /// `getGasForData` works out keeps what working that out wrote straight
+    /// into the repository, since `go()` commits it all the same: here the
+    /// store `getBtcTransactionConfirmations`' cost seeds with mainnet's
+    /// checkpoint, in the block's layout, and none of the height index. On
+    /// both of rskj's paths: from RSKIP136, and before it, where the limit
+    /// is held to the cost alone. No chain has the method before RSKIP136
+    /// (mainnet's bahamas is #3,397, its wasabi100 #1,591,000), so the second
+    /// runs every upgrade but RSKIP136, at mainnet's #1,000.
+    /// The same calls once RSKIP692 (cardamom1000) is in. A failing direct
+    /// call is an exceptional halt, and the halt's rollback takes the BTC
+    /// store with it: the seeded genesis block and head are gone, where
+    /// before they stayed. A call that returns still writes all three.
+    #[test]
+    fn rskip692_discards_the_btc_store_a_failing_bridge_call_seeded() {
+        use crate::abi::encode::{self, Arg};
+        use crate::bridge::btc_store::{btc_hash_to_storage_key, compute_work, StoredBlock};
+        use crate::bridge::storage::{bridge_storage_key, compound_key, BTC_BLOCK_HEIGHT_KEY};
+        let bridge = crate::precompiles::BRIDGE_ADDR;
+        let genesis = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+        let cells = [
+            btc_hash_to_storage_key(&genesis.block_hash()),
+            bridge_storage_key("blockStoreChainHead"),
+            compound_key(BTC_BLOCK_HEIGHT_KEY, "-", "0"),
+        ];
+        // What the block last wrote to the genesis block's cell, the head's
+        // and the index entry's, after its one transaction to the Bridge.
+        let written = |input: &[u8], gas_limit: u64| {
+            let result = execute_alone(
+                RskHardforkConfig::all_active(33),
+                8_000_000,
+                bridge,
+                U256::ZERO,
+                gas_limit,
+                input,
+                &[],
+            );
+            let last = |cell: &U256| {
+                let raw = &result.markers.raw_storage;
+                let write = raw
+                    .iter()
+                    .rev()
+                    .find(|(address, key, _)| *address == bridge && key == cell);
+                write.and_then(|(_, _, value)| value.clone())
+            };
+            (
+                result.tx_results[0].success,
+                cells.iter().map(last).collect::<Vec<_>>(),
+            )
+        };
+        // The genesis block in RSKIP454's layout, which its cell and the head
+        // both hold, and its hash as the index holds it.
+        let stored =
+            StoredBlock::new(genesis, 0, compute_work(genesis.bits)).serialize_compact_v2();
+        let hash = crate::bridge::btc_chain::bitcoin_hash_to_b256(&genesis.block_hash());
+        let indexed = crate::bridge::serialization::rlp_encode_element(hash.as_slice());
+        let nothing = vec![None, None, None];
+
+        // Seeded first, then refused for a tree of the wrong size.
+        let mut input = crate::abi::selector(
+            "registerBtcCoinbaseTransaction(bytes,bytes32,bytes,bytes32,bytes32)",
+        )
+        .to_vec();
+        input.extend(encode::args(&[
+            Arg::Bytes(&[]),
+            Arg::Word([0x11; 32]),
+            Arg::Bytes(&[]),
+            Arg::Word([0; 32]),
+            Arg::Word([0; 32]),
+        ]));
+        assert_eq!(
+            written(&input, 1_000_000),
+            (false, nothing.clone()),
+            "RSKIP692: the halt discards what the call wrote before it threw"
+        );
+
+        // Seeded by its cost, then out of gas: the cost is 27,000 at least.
+        let mut input = crate::abi::selector(
+            "getBtcTransactionConfirmations(bytes32,bytes32,uint256,bytes32[])",
+        )
+        .to_vec();
+        input.extend(encode::args(&[
+            Arg::Word([0x11; 32]),
+            Arg::Word([0x22; 32]),
+            Arg::Word(encode::int(0)),
+            Arg::Words(&[]),
+        ]));
+        let short = intrinsic_gas(&input, 68) + 1_000;
+        assert_eq!(
+            written(&input, short),
+            (false, nothing),
+            "and what it wrote before it ran out of gas"
+        );
 
         let input = crate::abi::selector("getBtcBlockchainBestChainHeight()").to_vec();
         let all = vec![Some(stored.clone()), Some(stored), Some(indexed)];
@@ -14018,7 +14183,7 @@ bf09f6e52420834e8e0e0b1a6df563aba550cf7f99e9724264187c45dcf3d73e8585a0e35196\
             cached_rlp: None,
         };
 
-        let executor = RskExecutor::new(RskHardforkConfig::all_active(33), block_store);
+        let executor = RskExecutor::new(all_active_before_cardamom(33), block_store);
 
         let result = executor
             .execute_tx(&header, &tx, sender, &root, store)
@@ -14450,7 +14615,7 @@ bf09f6e52420834e8e0e0b1a6df563aba550cf7f99e9724264187c45dcf3d73e8585a0e35196\
             cached_rlp: None,
         };
 
-        let executor = RskExecutor::new(RskHardforkConfig::all_active(33), block_store);
+        let executor = RskExecutor::new(all_active_before_cardamom(33), block_store);
 
         let result = executor
             .execute_tx(&header, &tx, sender, &root, store)
@@ -16964,7 +17129,17 @@ bf09f6e52420834e8e0e0b1a6df563aba550cf7f99e9724264187c45dcf3d73e8585a0e35196\
             run.name
         );
         let block_store = Arc::new(BlockStore::open(tempfile::tempdir().unwrap().path()).unwrap());
-        let executor = RskExecutor::new(RskHardforkConfig::rskj_regtest(), block_store)
+        // These runs are rskj's own, recorded before cardamom1000 existed, so
+        // they are replayed on the ladder that produced them. RSKIP692 changes
+        // what a failing *direct* call to the Bridge or REMASC settles as --
+        // success before it, an exceptional halt from it -- and two of these
+        // runs are exactly that call. Replaying them with it on would compare
+        // this node against a recording of different rules.
+        //
+        // RSKIP692's own behaviour is tested against its activation separately.
+        let hardforks = RskHardforkConfig::rskj_regtest()
+            .with_hardfork(crate::hardfork::RskNetworkUpgrade::Cardamom1000, None);
+        let executor = RskExecutor::new(hardforks, block_store)
             .with_bridge_constants(crate::bridge::constants::BridgeConstants::rskj_regtest());
         let header = Header {
             difficulty: U256::from(1),
