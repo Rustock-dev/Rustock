@@ -1246,6 +1246,14 @@ impl RskHardforkConfig {
     pub fn has_rskip378(&self, block_number: u64) -> bool {
         self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
     }
+
+    /// RSKIP455: a migration may take 150 inputs rather than 50, pays the new
+    /// federation in up to 50 outputs of 20 BTC rather than one of everything,
+    /// and the retiring federation is only forgotten once a migration round
+    /// builds nothing left to move (Cardamom1000).
+    pub fn has_rskip455(&self, block_number: u64) -> bool {
+        self.active_upgrade(block_number) >= RskNetworkUpgrade::Cardamom1000
+    }
 }
 
 fn upgrade_to_spec_id(upgrade: RskNetworkUpgrade) -> SpecId {

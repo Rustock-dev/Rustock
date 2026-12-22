@@ -41,8 +41,18 @@ pub struct BridgeConstants {
 
     // -- Peg-out batching --
 
-    /// Maximum inputs per peg-out BTC transaction.
+    /// Maximum inputs per peg-out BTC transaction, and per migration before
+    /// RSKIP455 (rskj `legacyMaxInputsPerMigrationTransaction`).
     pub max_inputs_per_pegout_transaction: u32,
+    /// rskj `maxInputsPerMigrationTransaction`: the inputs a migration may
+    /// take from RSKIP455 (cardamom1000), 150 on every network.
+    pub max_inputs_per_migration_transaction: u32,
+    /// rskj `maxOutputsPerMigrationTransaction`: the outputs a migration pays
+    /// the new federation at most, from RSKIP455.
+    pub max_outputs_per_migration_transaction: u32,
+    /// rskj `migrationValueForMultipleOutputs` (T): the value of each output
+    /// a migration splits itself into from RSKIP455, 20 BTC in satoshis.
+    pub migration_value_for_multiple_outputs: u64,
     /// Number of RSK blocks between peg-out batches.
     pub number_of_blocks_between_pegouts: u64,
 
@@ -194,6 +204,9 @@ impl BridgeConstants {
             minimum_pegout_tx_value: 400_000,          // 0.004 BTC
             minimum_pegout_value_percentage_to_receive_after_fee: 80,
             max_inputs_per_pegout_transaction: 50,
+            max_inputs_per_migration_transaction: 150,
+            max_outputs_per_migration_transaction: 50,
+            migration_value_for_multiple_outputs: 20 * 100_000_000,
             number_of_blocks_between_pegouts: 360,
             update_bridge_execution_period: 180_000,
             btc_height_when_block_index_activates: 696_022,
@@ -292,6 +305,9 @@ impl BridgeConstants {
             minimum_pegout_tx_value: 250_000,
             minimum_pegout_value_percentage_to_receive_after_fee: 80,
             max_inputs_per_pegout_transaction: 50,
+            max_inputs_per_migration_transaction: 150,
+            max_outputs_per_migration_transaction: 50,
+            migration_value_for_multiple_outputs: 20 * 100_000_000,
             number_of_blocks_between_pegouts: 360,
             update_bridge_execution_period: 180_000,
             btc_height_when_block_index_activates: 2_039_594,
@@ -418,6 +434,9 @@ impl BridgeConstants {
             minimum_pegout_tx_value: 250_000,
             minimum_pegout_value_percentage_to_receive_after_fee: 20,
             max_inputs_per_pegout_transaction: 10,
+            max_inputs_per_migration_transaction: 150,
+            max_outputs_per_migration_transaction: 50,
+            migration_value_for_multiple_outputs: 20 * 100_000_000,
             number_of_blocks_between_pegouts: 1,
             update_bridge_execution_period: 1,
             btc_height_when_block_index_activates: 0,

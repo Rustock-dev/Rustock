@@ -46,6 +46,9 @@ pub(super) const MAINNET_LOVELL700: u64 = 7_338_024;
 pub(super) const MAINNET_REED800: u64 = 8_052_200;
 /// Mainnet's vetiver900, which brings RSKIP551.
 pub(super) const MAINNET_VETIVER900: u64 = 8_804_200;
+/// Mainnet's cardamom1000, which brings RSKIP378, RSKIP455, RSKIP559,
+/// RSKIP643 and RSKIP692.
+pub(super) const MAINNET_CARDAMOM1000: u64 = 9_583_600;
 /// Testnet's lovell700.
 pub(super) const TESTNET_LOVELL700: u64 = 6_110_487;
 
@@ -1363,6 +1366,16 @@ impl Collections {
         crate::bridge::storage::store_old_federation_utxos(&mut self.bridge.ctx, &utxos);
     }
 
+    /// Moves the Bridge to block `number`, the storage as it stands.
+    pub(super) fn at_block(&mut self, number: u64) {
+        self.bridge.ctx.block.number = U256::from(number);
+    }
+
+    /// `updateCollections`, and what it answered.
+    pub(super) fn try_update(&mut self) -> Result<(), PrecompileError> {
+        self.bridge.try_update_collections()
+    }
+
     /// `count` peg-out requests of half a bitcoin, each with its
     /// transaction's hash.
     pub(super) fn requests(&mut self, count: u8) {
@@ -1510,12 +1523,19 @@ impl Bridge {
     /// rskj `BridgeSupport.updateCollections`, called by the Bridge's
     /// transaction.
     pub(super) fn update_collections(&mut self) {
+        self.try_update_collections()
+            .expect("updateCollections answers");
+    }
+
+    /// [`Bridge::update_collections`], and what it answered: a migration that
+    /// cannot be built fails the call before RSKIP455.
+    pub(super) fn try_update_collections(&mut self) -> Result<(), PrecompileError> {
         let tx = BridgeTxContext {
             rsk_sender: self.caller,
             ..self.tx.clone()
         };
         crate::bridge::peg::update_collections(&mut self.ctx, 0, &self.constants, &self.cfg, &tx)
-            .expect("updateCollections answers");
+            .map(|_| ())
     }
 
     /// What `address` holds.

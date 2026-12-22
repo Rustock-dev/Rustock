@@ -411,3 +411,44 @@ and the batched `@CsvSource` rows on both sides of the rule.
 | buildMigrationTransaction_whenTxWithFlyoverUtxosIsAlmostExceeding... | covered | same |
 | buildAmountTo_whenTxExceedsMaxTxSizeAllowed_... (standard multisig, 277) | gap | rskj runs it under iris300, so it is bitcoinj's own 100,000-byte ceiling rather than RSKIP378's; rustock's pre-378 path is covered by the vetiver rows above, at a federation whose boundary the ports pin exactly |
 | buildEmptyWalletTo_whenTxExceedsMaxTxSizeAllowed_... (three nested classes) | gap | the refund builder's own size ceiling, unchanged by RSKIP378 |
+
+## co.rsk.peg.BridgeUtilsTest / BridgeSupportProcessFundsMigrationTest — RSKIP455 (Cardamom)
+
+`BridgeUtilsTest.CalculateMigrationTransactionOutputsValuesTest` is ported
+whole: all twelve cases, with rskj's own boundaries (`T - 1`, `T`, `2T - 1`,
+`2T`, `2T + 1`, `3T - 1`, `3T`, `3T + 1`, `50T - 1`, `50T`, `50T + 1`, `100T`,
+`100T + 1`) against `bridge::peg::migration_output_values`.
+
+`BridgeSupportProcessFundsMigrationTest` is a 2,400-line class whose MTMU
+nests vary one dimension at a time (UTXO count × balance band × in-window or
+past the age). The ports take one case per behaviour the rule changes rather
+than the whole cross-product, each at mainnet's vetiver900 and cardamom1000
+so the contrast is the rule itself. They run the same twenty-member
+P2SH-P2WSH federation and the same 8,000-satoshi fee per kilobyte as rskj.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| CalculateMigrationTransactionOutputsValuesTest.WithValueBelowMTMUThreshold (3) | covered | `a_value_below_twice_the_multiple_outputs_value_is_one_output` |
+| ...WithValueBetweenMTMUAndLargeMTMUThreshold (6) | covered | `a_value_between_the_two_thresholds_is_outputs_of_the_multiple_outputs_value` |
+| ...WithValueAboveLargeMTMUThreshold (4) | covered | `a_value_at_fifty_times_the_multiple_outputs_value_is_fifty_even_outputs` |
+| duringMigration_preRSKIP455_withMoreUtxosThanMaxInputs_shouldCreateAMigrationTxEachTime | covered | `rskip455_raises_the_inputs_a_migration_takes_to_a_hundred_and_fifty` (the 50-input leg) |
+| duringMigration_aboveMaxInputsPerPegoutTx_shouldCreateAMigrationTxEachTime | covered | same (the 150-input leg) |
+| duringMigration_withOneUtxoBelowMTMUThresholdValue_shouldCreateMigrationTx | covered | `a_balance_below_the_threshold_migrates_in_one_output` |
+| duringMigration_withOneUtxoExactlyMTMUThresholdValue_shouldCreateMigrationTxWithMultipleOutputs | covered | `a_balance_at_the_threshold_migrates_in_two_outputs` |
+| duringMigration_withOneUtxoExactlyAtLargeMTMUThreshold_shouldCreateMigrationTxWithMaxOutputs | covered | `a_balance_at_fifty_times_the_value_migrates_in_fifty_outputs` |
+| duringMigration_preRSKIP455_withManyMinNonDustRetiringUtxos_whenMigrationBuildFails_shouldThrowIllegalStateException | covered | `rskip455_stops_a_migration_that_cannot_be_built_from_failing_the_call` |
+| duringMigration_postRSKIP455_withManyMinNonDustRetiringUtxos_whenMigrationBuildFails_shouldNotCreateMigrationTx | covered | same |
+| duringMigration_{pre,post}RSKIP455_withBalanceBelowMigrationCreationThreshold_shouldNotCreateMigrationTx | covered | `a_balance_under_half_the_fee_per_kilobyte_migrates_nothing_either_way` |
+| pastMigrationAge_preRSKIP455_withMoreUtxosThanMaxInputs_shouldCreateLastMigrationTxWithMaxInputsAndClearRetiringFedEvenIfUtxosRemain | covered | `rskip455_keeps_the_retiring_federation_until_a_round_creates_nothing` (the vetiver leg) |
+| pastMigrationAge_aboveMaxInputsPerPegoutTx_...AndClearRetiringFedOnceAllSpendableFundsAreMigrated (3 bands) | covered | same (the cardamom legs, three rounds) |
+| pastMigrationAge_withZeroBalance_shouldClearRetiringFedWithoutMigrationTx | covered | same (the third round) |
+| duringMigration_withZeroBalance / withNewFederationAgeBeforeMigrationBegins / withNoRetiringFederation | covered | `bridge_support_process_funds_migration_test` and the RSKIP294 ports before it |
+| the remaining MTMU nests (each band × {legacyMaxInputs+1, maxInputs, 2×maxInputs+1} UTXOs, in-window and past the age) | gap | the same three code paths with a different number of inputs; the cap and the split are pinned separately above |
+| duringMigration_withMaxInputsPerPegoutTxUtxos_allFlyover_shouldCreateMigrationTxWithMaxOutputs | gap | the flyover redeem's cost per input is pinned by `a_flyover_redeem_costs_three_inputs_of_room` (RSKIP378), not re-run here |
+| MigrationWithCoinbaseUtxo (6) | gap | RSKIP643, issue #448 |
+| P2shErpFederationTest / StandardMultisigFederationTest (pre-455 only) | covered | `bridge_support_process_funds_migration_test` |
+
+Beyond rskj: `the_largest_migration_rskip455_allows_fits_inside_rskip378s_ceiling`
+and `rskip378_leaves_a_fifty_output_migration_a_hundred_and_eighty_inputs`
+check the new cap against the ceiling the same fork brings — see
+`cardamom-spec-vs-rskj.md`.

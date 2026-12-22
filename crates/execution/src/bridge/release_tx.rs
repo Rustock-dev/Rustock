@@ -76,7 +76,7 @@ fn signing_witness_bytes(threshold: usize, redeem: &[u8]) -> usize {
 /// counted in the base size *and* a witness is assumed on top of them, so
 /// the estimate is an upper bound rather than the size the transaction will
 /// have. rskj means it to be one.
-pub(super) fn unsigned_segwit_vsize<'r>(
+pub(crate) fn unsigned_segwit_vsize<'r>(
     tx: &BtcTransaction,
     redeems: impl IntoIterator<Item = &'r [u8]>,
     threshold: usize,

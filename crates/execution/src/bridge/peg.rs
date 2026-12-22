@@ -4475,6 +4475,47 @@ fn pegout_entry_hash(entry: &PegoutWaitingForConfirmations) -> u32 {
     31u32.wrapping_mul(r).wrapping_add(long_hash_code)
 }
 
+/// rskj `BridgeUtils.calculateMigrationTransactionOutputsValues`: the values
+/// a migration pays the active federation from RSKIP455, where it moves its
+/// balance in several outputs rather than one (MTMU).
+///
+/// With `T = migrationValueForMultipleOutputs` (20 BTC) and
+/// `N = maxOutputsPerMigrationTransaction` (50):
+///
+/// * under `2T`, one output of everything, as before the rule;
+/// * at `N * T` or above, `N` outputs of `balance / N`, the last carrying the
+///   remainder too (`getEvenlyDistributedMigrationTransactionOutputs`);
+/// * in between, as many outputs of exactly `T` as fit, with whatever is left
+///   over added to the **last** of them
+///   (`getFixedValueMigrationTransactionOutputs`).
+///
+/// The fee comes out of these outputs afterwards (`recipientsPayFees`), so
+/// they sum to the whole balance.
+pub(crate) fn migration_output_values(balance: u64, config: &BridgeConstants) -> Vec<u64> {
+    let t = config.migration_value_for_multiple_outputs;
+    let n = config.max_outputs_per_migration_transaction as u64;
+    if balance < t.saturating_mul(2) {
+        return vec![balance];
+    }
+    if balance >= t.saturating_mul(n) {
+        let per_output = balance / n;
+        let remainder = balance % n;
+        let mut outputs = vec![per_output; (n - 1) as usize];
+        outputs.push(per_output + remainder);
+        return outputs;
+    }
+    let mut outputs = Vec::new();
+    let mut remaining = balance;
+    while remaining >= t {
+        outputs.push(t);
+        remaining -= t;
+    }
+    if remaining > 0 {
+        *outputs.last_mut().expect("balance >= 2T leaves an output") += remaining;
+    }
+    outputs
+}
+
 /// rskj `BridgeSupport.processFundsMigration`.
 fn process_funds_migration<CTX: crate::RskContextTr>(
     ctx: &mut CTX,
@@ -4524,11 +4565,22 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
     // its UTXO set to the first `maxInputsPerPegoutTransaction` entries
     // (`utxos.subList(0, limit)`, BridgeSupport.java:1249-1251, 312-323), so the
     // migration balance, fee floor, and coin selection only ever see those.
+    // RSKIP455 (cardamom1000) raises that cap: rskj
+    // `BridgeConstants.getMaxInputsPerMigrationTransaction(activations)` reads
+    // `legacyMaxInputsPerMigrationTransaction` (the peg-out cap: 50 on
+    // mainnet and testnet, 10 on regtest) below the rule and
+    // `maxInputsPerMigrationTransaction` (150 everywhere) from it.
+    let rskip455 = hardfork_cfg.has_rskip455(block_number);
+    let max_migration_inputs = if rskip455 {
+        config.max_inputs_per_migration_transaction
+    } else {
+        config.max_inputs_per_pegout_transaction
+    };
     let migration_utxos: Vec<super::storage::BridgeUtxo> = if hardfork_cfg.has_rskip294(block_number)
     {
         old_utxos
             .iter()
-            .take(config.max_inputs_per_pegout_transaction as usize)
+            .take(max_migration_inputs as usize)
             .cloned()
             .collect()
     } else {
@@ -4537,8 +4589,18 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
     let balance: u64 = migration_utxos.iter().map(|u| u.value_satoshis).sum();
     let fee_per_kb = get_effective_fee_per_kb(ctx, config);
 
-    let should_migrate = (in_migration_age && balance > fee_per_kb / 2)
+    // rskj `hasMinimumFundsToMigrate`: below RSKIP455 the balance has to beat
+    // half the fee per kilobyte (a guess at the fee of a 500-byte
+    // transaction); from it, any positive balance is tried, and a wallet that
+    // holds nothing but dust simply builds nothing.
+    let has_minimum_funds_to_migrate = if rskip455 {
+        balance > 0
+    } else {
+        balance > fee_per_kb / 2
+    };
+    let should_migrate = (in_migration_age && has_minimum_funds_to_migrate)
         || (past_migration_age && balance > 0);
+    let mut migration_tx_created = false;
     if should_migrate {
         // The retiring federation spends with the redeem of its STORED format
         // version (plain / NON_STANDARD_ERP / P2SH-ERP / P2SH-P2WSH-ERP), like
@@ -4611,30 +4673,56 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
         // createMigrationTransaction throws ("Retiring federation wallet cannot
         // be emptied"), as it throws where bitcoinj can't size an input.
         let dust = super::release_tx::min_non_dust_value(&active_script);
-        let mut target = balance;
-        let built: Result<super::release_tx::BuiltPegout, PrecompileError> = loop {
-            if target < dust {
-                break Err(PrecompileError::other(
-                    "createMigrationTransaction: the retiring federation's wallet cannot be emptied",
-                ));
-            }
-            let outputs = [super::release_tx::PegoutOutput {
-                script: active_script.clone(),
-                amount_satoshis: target,
-            }];
-            match super::release_tx::complete_pegout_tx(
+        let build_with = |outputs: &[super::release_tx::PegoutOutput]| {
+            super::release_tx::complete_pegout_tx(
                 &migration_utxos,
-                &outputs,
+                outputs,
                 &active_script,
                 redeem_for,
                 fee_per_kb,
                 migration_tx_version,
                 retiring_is_segwit,
                 hardfork_cfg.has_rskip378(block_number),
-            ) {
-                Ok(Some(b)) => break Ok(b),
-                Ok(None) => target /= 2,
-                Err(e) => break Err(PrecompileError::from(e)),
+            )
+        };
+        let built: Result<super::release_tx::BuiltPegout, PrecompileError> = if rskip455 {
+            // RSKIP455 `createMigrationTransaction`: one attempt, over the
+            // output list `BridgeUtils.calculateMigrationTransactionOutputsValues`
+            // splits the balance into, and no halving loop. A build that fails
+            // is not an error any more -- the round simply creates nothing,
+            // which is also what keeps the retiring federation alive below.
+            let outputs: Vec<super::release_tx::PegoutOutput> =
+                migration_output_values(balance, config)
+                    .into_iter()
+                    .map(|amount_satoshis| super::release_tx::PegoutOutput {
+                        script: active_script.clone(),
+                        amount_satoshis,
+                    })
+                    .collect();
+            match build_with(&outputs) {
+                Ok(Some(b)) => Ok(b),
+                Ok(None) => Err(PrecompileError::other(
+                    "createMigrationTransaction: no migration transaction was built",
+                )),
+                Err(e) => Err(PrecompileError::from(e)),
+            }
+        } else {
+            let mut target = balance;
+            loop {
+                if target < dust {
+                    break Err(PrecompileError::other(
+                        "createMigrationTransaction: the retiring federation's wallet cannot be emptied",
+                    ));
+                }
+                let outputs = [super::release_tx::PegoutOutput {
+                    script: active_script.clone(),
+                    amount_satoshis: target,
+                }];
+                match build_with(&outputs) {
+                    Ok(Some(b)) => break Ok(b),
+                    Ok(None) => target /= 2,
+                    Err(e) => break Err(PrecompileError::from(e)),
+                }
             }
         };
         // processFundsMigration lets what migrateFunds throws fail the call while
@@ -4642,9 +4730,14 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
         // throw, migrates nothing, and retires the federation all the same.
         let built = match built {
             Ok(built) => Some(built),
-            Err(_) if past_migration_age => None,
+            // From RSKIP455 `createMigrationTransaction` throws nothing: a
+            // build that does not succeed is reported as "not created" and
+            // the round ends quietly, inside the migration age as well as
+            // past it.
+            Err(_) if rskip455 || past_migration_age => None,
             Err(e) => return Err(e),
         };
+        migration_tx_created = built.is_some();
 
         if let Some(built) = built {
             // RSKIP379: settleReleaseRequest indexes every pegout — migrations
@@ -4698,7 +4791,12 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
         }
     }
 
-    if past_migration_age {
+    // rskj `shouldClearRetiredFederation`: below RSKIP455 the retiring
+    // federation is forgotten the first time the Bridge looks past the
+    // migration age, whatever was moved. From the rule it is only forgotten
+    // once a round builds nothing -- 150 inputs at a time may take several
+    // rounds to empty a large wallet, and the federation has to outlive them.
+    if past_migration_age && !(rskip455 && migration_tx_created) {
         // clearRetiredFederation: the old federation is gone for good. rskj
         // saveOldFederation writes the format-version cell on every save once
         // RSKIP123 is active — even this clearing one (the federation cell is
