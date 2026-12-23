@@ -55,3 +55,7 @@ pegout-alerts.toml
 # checkout and is per-machine, not per-project; it is also exactly the kind of
 # file that should never reach a commit.
 /.claude/
+
+# The Cardamom spec-vs-code report is kept outside this repository
+# (/home/paseo/doc): it is for the rskj developers, not for publication.
+docs/cardamom-spec-vs-rskj.md

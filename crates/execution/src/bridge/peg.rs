@@ -150,7 +150,10 @@ fn validations_for_register_btc_transaction<CTX: crate::RskContextTr>(
     btc_tx_hash: &[u8; 32],
     height: i32,
     pmt_data: &[u8],
-    btc_tx_data: &[u8],
+    // The serialized transaction, where the caller gave one. rskj's
+    // `validatePegoutTxRegistration` has only a hash to go on and so leaves
+    // out `validateInputsCount`; `validateBtcTxRegistration` runs it.
+    btc_tx_data: Option<&[u8]>,
 ) -> Result<(), Invalid> {
     let block_number = revm::context_interface::Block::number(ctx.block()).to::<u64>();
     let rskip143 = hardfork_cfg.has_rskip143(block_number);
@@ -190,7 +193,7 @@ fn validations_for_register_btc_transaction<CTX: crate::RskContextTr>(
     // `BridgeUtils.validateInputsCount` throws for a transaction with no
     // inputs. It runs before any block is looked at, and a one-leaf tree
     // proves any bytes at all, so a crafted transaction reaches it.
-    if !has_inputs(btc_tx_data, rskip143) {
+    if btc_tx_data.is_some_and(|data| !has_inputs(data, rskip143)) {
         return Err(Invalid::Thrown("the transaction has no inputs"));
     }
 
@@ -322,7 +325,7 @@ pub fn register_btc_transaction<CTX: crate::RskContextTr>(
             &btc_tx_hash,
             btc_block_height,
             &pmt_data,
-            &btc_tx_data,
+            Some(&btc_tx_data),
         )
     };
     match validation {
@@ -398,9 +401,61 @@ pub fn register_btc_transaction<CTX: crate::RskContextTr>(
     // rskj marks processed txs with the RSK execution block number
     // (BridgeSupport.markTxAsProcessed), not the BTC block height.
     let rsk_height = revm::context_interface::Block::number(ctx.block()).to::<u64>();
+    // RSKIP643 stamps every UTXO it credits with the Bitcoin height that
+    // confirmed it, and logs what it credited.
+    let registration = UtxoRegistration::new(btc_block_height, hardfork_cfg, rsk_height, config);
     // Attribute anything this call records, including from helpers several
     // frames down that have no block of their own.
     crate::silent::set_position(rsk_height, tx_ctx.tx_index);
+
+    // RSKIP643: a release the Bridge recorded when it built it is credited
+    // from that record, whatever the classification would have made of it,
+    // and nothing else about the transaction is read. The one exception is
+    // the SVP fund transaction while its hash is still the unsigned one:
+    // the spend transaction is built from the whole fund transaction, so
+    // that one has to come through here in full.
+    if hardfork_cfg.has_rskip643(rsk_height) {
+        let display_txid = btc_txid_event_bytes(&btc_tx);
+        let has_pending =
+            !super::storage::load_federations_pending_utxos(ctx, &display_txid).is_empty();
+        let unsigned_fund = super::serialization::rlp_decode_element(&bridge_load_bytes_named(
+            ctx,
+            super::storage::SVP_FUND_TX_HASH_UNSIGNED_KEY,
+        ))
+        .as_deref()
+            == Some(&display_txid[..]);
+        if has_pending && !unsigned_fund {
+            let credited: u64 = btc_tx
+                .output
+                .iter()
+                .filter(|o| o.script_pubkey == fed_script)
+                .map(|o| o.value.to_sat())
+                .sum();
+            register_pending_utxos_by_txid(
+                ctx,
+                &display_txid,
+                btc_block_height,
+                config,
+                hardfork_cfg,
+                rsk_height,
+            );
+            record_pegin(
+                SilentKind::BtcTxMarkedProcessed,
+                &btc_tx,
+                tx_ctx,
+                credited,
+                "PEGOUT_OR_MIGRATION",
+                vec![],
+            );
+            set_btc_tx_processed(
+                ctx,
+                &legacy_txid,
+                rsk_height,
+                hardfork_cfg.has_rskip134(rsk_height),
+            );
+            return Ok(PrecompileOutput::new(gas_cost, Bytes::new()));
+        }
+    }
 
     // rskj `PegUtils.getTransactionType` reads the pegout index from RSKIP379
     // for a transaction in a Bitcoin block at least the index's start height
@@ -442,13 +497,14 @@ pub fn register_btc_transaction<CTX: crate::RskContextTr>(
                 // retiring) federation, then mark the tx processed.
                 let active_utxo_key =
                     active_federation_utxo_key(ctx, config, hardfork_cfg, rsk_height);
-                register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key);
+                register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key, &registration);
                 if let Some((_, retiring_script)) = &retiring {
                     register_federation_outputs(
                         ctx,
                         &btc_tx,
                         retiring_script,
                         super::storage::OLD_FEDERATION_BTC_UTXOS_KEY,
+                        &registration,
                     );
                 }
                 if is_fund {
@@ -628,13 +684,14 @@ pub fn register_btc_transaction<CTX: crate::RskContextTr>(
             vec![],
         );
         let active_utxo_key = active_federation_utxo_key(ctx, config, hardfork_cfg, rsk_height);
-        register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key);
+        register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key, &registration);
         if let Some((_, retiring_script)) = &retiring {
             register_federation_outputs(
                 ctx,
                 &btc_tx,
                 retiring_script,
                 super::storage::OLD_FEDERATION_BTC_UTXOS_KEY,
+                &registration,
             );
         }
         set_btc_tx_processed(ctx, &legacy_txid, rsk_height, hardfork_cfg.has_rskip134(rsk_height));
@@ -912,9 +969,9 @@ pub fn register_btc_transaction<CTX: crate::RskContextTr>(
         );
 
         let active_utxo_key = active_federation_utxo_key(ctx, config, hardfork_cfg, rsk_height);
-        register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key);
+        register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key, &registration);
         if let Some((_, retiring_script)) = &retiring {
-            register_federation_outputs(ctx, &btc_tx, retiring_script, super::storage::OLD_FEDERATION_BTC_UTXOS_KEY);
+            register_federation_outputs(ctx, &btc_tx, retiring_script, super::storage::OLD_FEDERATION_BTC_UTXOS_KEY, &registration);
         }
         set_btc_tx_processed(ctx, &legacy_txid, rsk_height, hardfork_cfg.has_rskip134(rsk_height));
         return Ok(PrecompileOutput::new(gas_cost, Bytes::new()));
@@ -1222,13 +1279,14 @@ pub fn register_btc_transaction<CTX: crate::RskContextTr>(
     // set that backs it (the OLD set while a committed federation awaits
     // activation); outputs paying the retiring federation feed the OLD set.
     let active_utxo_key = active_federation_utxo_key(ctx, config, hardfork_cfg, rsk_height);
-    register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key);
+    register_federation_outputs(ctx, &btc_tx, &fed_script, active_utxo_key, &registration);
     if let Some((_, retiring_script)) = &retiring {
         register_federation_outputs(
             ctx,
             &btc_tx,
             retiring_script,
             super::storage::OLD_FEDERATION_BTC_UTXOS_KEY,
+            &registration,
         );
     }
 
@@ -1495,6 +1553,7 @@ fn emit_pegin_rejection_release<CTX: crate::RskContextTr>(
         fee_per_kb,
         tx_version,
         format >= 4000,
+        hardfork_cfg.has_rskip378(rsk_height),
     )?;
     tracing::debug!(
         "pegin rejection release: utxos {} fee_per_kb {} built {:?}",
@@ -1861,6 +1920,7 @@ fn register_federation_outputs<CTX: crate::RskContextTr>(
     btc_tx: &BtcTransaction,
     fed_script: &bitcoin::ScriptBuf,
     utxo_key: &str,
+    registration: &UtxoRegistration,
 ) {
     let new_utxos: Vec<BridgeUtxo> = btc_tx
         .output
@@ -1871,14 +1931,131 @@ fn register_federation_outputs<CTX: crate::RskContextTr>(
             tx_hash: btc_txid_event_bytes(btc_tx),
             vout: index as u32,
             value_satoshis: o.value.to_sat(),
-            height: 0,
+            // rskj `BridgeUtils.getHeightForNewUtxos`: zero until RSKIP643,
+            // the height of the Bitcoin block that confirmed the transaction
+            // from it. A UTXO registered before the rule keeps its zero, and
+            // so reads as older than the chain.
+            height: registration.height,
             script: o.script_pubkey.to_bytes(),
             coinbase: btc_tx.is_coinbase(),
         })
         .collect();
+    // rskj's `registerUtxosToThe*Federation` returns early on an empty list,
+    // because reading a federation's UTXO set marks it to be saved. Reading
+    // and writing it back unchanged writes the same bytes, so the two are
+    // the same state; what the guard really decides is the event below.
+    registration.log(ctx, fed_script, &new_utxos);
     let mut utxos = load_utxos_at(ctx, utxo_key);
     utxos.extend(new_utxos);
     store_utxos_at(ctx, utxo_key, &utxos);
+}
+
+/// What a registration of a transaction's outputs needs beyond the outputs:
+/// the Bitcoin height to stamp them with, and what RSKIP643 asks be logged.
+pub(super) struct UtxoRegistration<'a> {
+    /// The height of the Bitcoin block that confirmed the transaction, or
+    /// zero below RSKIP643 (`BridgeUtils.getHeightForNewUtxos`).
+    height: u32,
+    /// RSKIP643 is in force, so `utxos_registered` is logged.
+    rskip643: bool,
+    config: &'a BridgeConstants,
+    /// A flyover peg-in logs `flyover_utxos_registered` instead, carrying the
+    /// derivation hash the outputs were paid under.
+    flyover_derivation_hash: Option<[u8; 32]>,
+    /// The federation address to log, when it is not the address of the
+    /// script the outputs paid. A flyover peg-in pays a *derived* P2SH, but
+    /// rskj logs `getActiveFederationAddress()` /
+    /// `getRetiringFederationAddress()` — the federation's own address.
+    address_hash160: Option<[u8; 20]>,
+}
+
+impl<'a> UtxoRegistration<'a> {
+    /// A registration at `btc_height`, which is only kept from RSKIP643.
+    pub(super) fn new(
+        btc_height: i32,
+        hardfork_cfg: &RskHardforkConfig,
+        rsk_height: u64,
+        config: &'a BridgeConstants,
+    ) -> Self {
+        let rskip643 = hardfork_cfg.has_rskip643(rsk_height);
+        Self {
+            height: if rskip643 {
+                btc_height.max(0) as u32
+            } else {
+                0
+            },
+            rskip643,
+            config,
+            flyover_derivation_hash: None,
+            address_hash160: None,
+        }
+    }
+
+    /// The same, for the outputs a flyover peg-in paid under
+    /// `derivation_hash` to the federation whose own P2SH hashes to
+    /// `federation_hash160` — which is the address rskj logs, not the
+    /// derived one the outputs actually paid.
+    pub(super) fn flyover(
+        mut self,
+        derivation_hash: [u8; 32],
+        federation_hash160: [u8; 20],
+    ) -> Self {
+        self.flyover_derivation_hash = Some(derivation_hash);
+        self.address_hash160 = Some(federation_hash160);
+        self
+    }
+
+    /// rskj `logUtxosRegistered` / `logFlyoverUtxosRegistered`: from RSKIP643
+    /// every credit of a live federation's UTXO set is logged, with the
+    /// values and output indexes of what was credited and the address that
+    /// was paid.
+    fn log<CTX: crate::RskContextTr>(
+        &self,
+        ctx: &mut CTX,
+        fed_script: &bitcoin::ScriptBuf,
+        registered: &[BridgeUtxo],
+    ) {
+        if !self.rskip643 || registered.is_empty() {
+            return;
+        }
+        let hash160 = match self.address_hash160 {
+            Some(hash160) => hash160,
+            None => {
+                let script = fed_script.as_bytes();
+                // Every script a federation is paid at is a P2SH one,
+                // `OP_HASH160 <20 bytes> OP_EQUAL`.
+                let Some(hash160): Option<[u8; 20]> = script
+                    .get(2..22)
+                    .and_then(|slice| slice.try_into().ok())
+                    .filter(|_| script.len() == 23)
+                else {
+                    return;
+                };
+                hash160
+            }
+        };
+        let address = super::governance::p2sh_base58_address(&hash160, self.config);
+        let values: Vec<u64> = registered.iter().map(|u| u.value_satoshis).collect();
+        let indexes: Vec<u64> = registered.iter().map(|u| u64::from(u.vout)).collect();
+        let btc_tx_hash = registered[0].tx_hash;
+        match self.flyover_derivation_hash {
+            Some(derivation_hash) => super::events::log_flyover_utxos_registered(
+                ctx,
+                &btc_tx_hash,
+                &values,
+                &indexes,
+                &address,
+                &derivation_hash,
+            ),
+            None => super::events::log_utxos_registered(
+                ctx,
+                &btc_tx_hash,
+                &values,
+                &indexes,
+                &address,
+            ),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,7 +2288,7 @@ pub fn register_fast_bridge_btc_transaction<CTX: crate::RskContextTr>(
         &btc_tx_hash,
         btc_block_height,
         &pmt_data,
-        &btc_tx_data,
+        Some(&btc_tx_data),
     ) {
         Ok(()) => {}
         Err(Invalid::Swallowed(_)) => {
@@ -2355,8 +2532,12 @@ pub fn register_fast_bridge_btc_transaction<CTX: crate::RskContextTr>(
     set_flyover_federation_information(ctx, &flyover_hash, &fed_p2sh_hash, &flyover_p2sh_hash);
 
     let rsk_height = rsk_height_of(ctx);
+    // RSKIP643: the outputs a flyover peg-in pays are logged as flyover ones,
+    // under the derivation hash they were paid at.
+    let registration = UtxoRegistration::new(btc_block_height, hardfork_cfg, rsk_height, config)
+        .flyover(flyover_hash, fed_p2sh_hash);
     let active_utxo_key = active_federation_utxo_key(ctx, config, hardfork_cfg, rsk_height);
-    register_federation_outputs(ctx, &btc_tx, &flyover_script, active_utxo_key);
+    register_federation_outputs(ctx, &btc_tx, &flyover_script, active_utxo_key, &registration);
 
     // saveFlyoverRetiringFederationDataInStorage (RSKIP293): only when the
     // retiring fed actually received flyover UTXOs (rskj guards on a non-empty
@@ -2370,8 +2551,17 @@ pub fn register_fast_bridge_btc_transaction<CTX: crate::RskContextTr>(
             set_flyover_federation_information(
                 ctx, &flyover_hash, &r.fed_p2sh_hash, &r.flyover_p2sh_hash,
             );
+            // The retiring federation's own address is logged for its
+            // share, not the active one's.
+            let retiring_registration =
+                UtxoRegistration::new(btc_block_height, hardfork_cfg, rsk_height, config)
+                    .flyover(flyover_hash, r.fed_p2sh_hash);
             register_federation_outputs(
-                ctx, &btc_tx, &r.flyover_script, super::storage::OLD_FEDERATION_BTC_UTXOS_KEY,
+                ctx,
+                &btc_tx,
+                &r.flyover_script,
+                super::storage::OLD_FEDERATION_BTC_UTXOS_KEY,
+                &retiring_registration,
             );
         }
     }
@@ -2452,6 +2642,248 @@ fn pegout_tx_sig_hash_key(sig_hash: &[u8; 32]) -> U256 {
         "-",
         &to_hex(sig_hash),
     )
+}
+
+/// The P2SH output scripts the live federations are paid at: the active one
+/// and, where there is one, the retiring one (rskj
+/// `getNoSpendWalletForLiveFederations` over `getLiveFederations`).
+fn live_federation_output_scripts<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    config: &BridgeConstants,
+    hardfork_cfg: &RskHardforkConfig,
+    block_number: u64,
+) -> Vec<bitcoin::ScriptBuf> {
+    let (_, active_redeem) =
+        active_federation_keys_and_redeem(ctx, config, hardfork_cfg, block_number);
+    let active_format = active_federation_format(ctx, config, hardfork_cfg, block_number);
+    let mut scripts = vec![p2sh_output_script(&federation_output_hash160(
+        &active_redeem,
+        active_format,
+    ))];
+    let retiring_format =
+        federation_format_version(ctx, super::storage::OLD_FEDERATION_FORMAT_VERSION_KEY);
+    if let Some((_, retiring_redeem)) =
+        retiring_federation_keys_and_redeem(ctx, config, hardfork_cfg, block_number)
+    {
+        scripts.push(p2sh_output_script(&federation_output_hash160(
+            &retiring_redeem,
+            retiring_format,
+        )));
+    }
+    scripts
+}
+
+/// rskj `BridgeSupport.savePegoutTxInfo`, the RSKIP643 (cardamom1000) branch:
+/// instead of indexing the release by the sighash of its first input, record
+/// the outputs it pays back to a live federation under the release's own
+/// txid, for `registerPegoutTransaction` to credit later.
+///
+/// The outputs are stored with height zero; the height that is kept is the
+/// one the registering call proves. A release that pays no live federation
+/// back is not recorded at all, and so cannot be registered by hash --
+/// there would be nothing to credit.
+fn save_release_pending_utxos<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    release_tx: &BtcTransaction,
+    config: &BridgeConstants,
+    hardfork_cfg: &RskHardforkConfig,
+    block_number: u64,
+) {
+    let scripts = live_federation_output_scripts(ctx, config, hardfork_cfg, block_number);
+    let txid = btc_txid_event_bytes(release_tx);
+    let pending: Vec<BridgeUtxo> = release_tx
+        .output
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| scripts.contains(&o.script_pubkey))
+        .map(|(index, o)| BridgeUtxo {
+            tx_hash: txid,
+            vout: index as u32,
+            value_satoshis: o.value.to_sat(),
+            height: 0,
+            script: o.script_pubkey.to_bytes(),
+            coinbase: false,
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    super::storage::store_federations_pending_utxos(ctx, &txid, &pending);
+}
+
+/// rskj `BridgeSupport.registerNewUTXOsByTxId` (RSKIP643): move the outputs
+/// recorded under `btc_txid` to the federation each pays, stamped with the
+/// height the registering call proved, then forget the entry.
+///
+/// An output whose script matches neither live federation is discarded: the
+/// federation that was paid may have been forgotten between the release's
+/// creation and its confirmation. The active federation is checked first, so
+/// an output is never credited twice where the two share a script.
+fn register_pending_utxos_by_txid<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    btc_txid: &[u8; 32],
+    btc_height: i32,
+    config: &BridgeConstants,
+    hardfork_cfg: &RskHardforkConfig,
+    block_number: u64,
+) {
+    let pending = super::storage::load_federations_pending_utxos(ctx, btc_txid);
+    let scripts = live_federation_output_scripts(ctx, config, hardfork_cfg, block_number);
+    let (active_script, retiring_script) = (scripts[0].clone(), scripts.get(1).cloned());
+    let height = btc_height.max(0) as u32;
+    let mut to_active: Vec<BridgeUtxo> = Vec::new();
+    let mut to_retiring: Vec<BridgeUtxo> = Vec::new();
+    for utxo in pending {
+        let utxo = BridgeUtxo { height, ..utxo };
+        if utxo.script == active_script.as_bytes() {
+            to_active.push(utxo);
+        } else if retiring_script
+            .as_ref()
+            .is_some_and(|script| utxo.script == script.as_bytes())
+        {
+            to_retiring.push(utxo);
+        } else {
+            tracing::debug!(
+                "registerPegoutTransaction: discarding output {} of {}, \
+                 whose script matches no live federation",
+                utxo.vout,
+                alloy_primitives::hex::encode(btc_txid)
+            );
+        }
+    }
+    let registration = UtxoRegistration::new(btc_height, hardfork_cfg, block_number, config);
+    let active_key = active_federation_utxo_key(ctx, config, hardfork_cfg, block_number);
+    credit_federation(ctx, active_key, &active_script, to_active, &registration);
+    if let Some(script) = retiring_script {
+        credit_federation(
+            ctx,
+            super::storage::OLD_FEDERATION_BTC_UTXOS_KEY,
+            &script,
+            to_retiring,
+            &registration,
+        );
+    }
+    // removeFederationsPendingBtcUTXOs: the entry is spent.
+    super::storage::store_federations_pending_utxos(ctx, btc_txid, &[]);
+}
+
+/// rskj `registerUtxosToThe*Federation`: add `credited` to the set at
+/// `utxo_key` and log what was added. Nothing is read when there is nothing
+/// to add, because reading a federation's set marks it to be saved.
+fn credit_federation<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    utxo_key: &str,
+    fed_script: &bitcoin::ScriptBuf,
+    credited: Vec<BridgeUtxo>,
+    registration: &UtxoRegistration,
+) {
+    if credited.is_empty() {
+        return;
+    }
+    registration.log(ctx, fed_script, &credited);
+    let mut utxos = load_utxos_at(ctx, utxo_key);
+    utxos.extend(credited);
+    store_utxos_at(ctx, utxo_key, &utxos);
+}
+
+/// rskj `BridgeSupport.registerPegoutTransaction` (RSKIP643, cardamom1000):
+/// credit the outputs a release pays back to a live federation from a proof
+/// of its hash alone, without the transaction itself.
+///
+/// The call changes nothing, and still succeeds, when the hash names no
+/// recorded release, when it is the SVP fund transaction still awaiting its
+/// signatures (that one has to come through `registerBtcTransaction`, which
+/// needs the whole transaction to build the spend from), when the hash was
+/// already registered, or when the height and the partial merkle tree do not
+/// prove it. Every one of those is a `RegisterBtcTransactionException` rskj
+/// catches and logs.
+pub fn register_pegout_transaction<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    args: &[u8],
+    gas_cost: u64,
+    config: &BridgeConstants,
+    hardfork_cfg: &RskHardforkConfig,
+    tx_ctx: &BridgeTxContext,
+) -> Result<PrecompileOutput, PrecompileError> {
+    let decoded = crate::abi::Args::new(args);
+    let (Some(btc_tx_hash), Some(height), Some(pmt_data)) =
+        (decoded.bytes32(0), decoded.int(1), decoded.bytes(2))
+    else {
+        return Err(PrecompileError::other(
+            "registerPegoutTransaction: malformed arguments",
+        ));
+    };
+    let pmt_data = pmt_data.to_vec();
+    let btc_block_height = height.int_value();
+    // `Sha256Hash.wrap(args[0])` takes the hash as bitcoinj holds a txid:
+    // display order, which is what the pending index is keyed by and what
+    // the recorded outputs carry. The partial merkle tree's hashes and the
+    // processed-transactions map are both in the internal order, so the
+    // reverse of it is what they are asked with.
+    let btc_tx_hash_internal = {
+        let mut internal = btc_tx_hash;
+        internal.reverse();
+        internal
+    };
+    let block_number = revm::context_interface::Block::number(ctx.block()).to::<u64>();
+    crate::silent::set_position(block_number, tx_ctx.tx_index);
+    super::btc_chain::ensure_btc_block_store(ctx, config, hardfork_cfg)?;
+
+    let nothing = Ok(PrecompileOutput::new(gas_cost, Bytes::new()));
+    if super::storage::load_federations_pending_utxos(ctx, &btc_tx_hash).is_empty() {
+        tracing::debug!("registerPegoutTransaction: no pending UTXOs to register");
+        return nothing;
+    }
+    // The SVP fund transaction, while it is still unsigned, is the one
+    // release that must arrive whole.
+    let fund_hash = super::serialization::rlp_decode_element(&bridge_load_bytes_named(
+        ctx,
+        super::storage::SVP_FUND_TX_HASH_UNSIGNED_KEY,
+    ));
+    if fund_hash.as_deref() == Some(&btc_tx_hash[..]) {
+        tracing::debug!("registerPegoutTransaction: the transaction is the SVP fund tx");
+        return nothing;
+    }
+    if is_btc_tx_processed(ctx, &btc_tx_hash_internal) {
+        tracing::debug!("registerPegoutTransaction: transaction already processed");
+        return nothing;
+    }
+
+    match validations_for_register_btc_transaction(
+        ctx,
+        config,
+        hardfork_cfg,
+        &btc_tx_hash_internal,
+        btc_block_height,
+        &pmt_data,
+        None,
+    ) {
+        Ok(()) => {}
+        Err(Invalid::Swallowed(m)) => {
+            tracing::debug!("registerPegoutTransaction: {m}; returning success");
+            return nothing;
+        }
+        Err(Invalid::Thrown(m) | Invalid::IllegalArgument(m)) => {
+            tracing::debug!("registerPegoutTransaction: {m}; throwing");
+            return Err(PrecompileError::other(m));
+        }
+    }
+
+    register_pending_utxos_by_txid(
+        ctx,
+        &btc_tx_hash,
+        btc_block_height,
+        config,
+        hardfork_cfg,
+        block_number,
+    );
+    set_btc_tx_processed(
+        ctx,
+        &btc_tx_hash_internal,
+        block_number,
+        hardfork_cfg.has_rskip134(block_number),
+    );
+    nothing
 }
 
 /// rskj `BridgeStorageProvider.setPegoutTxSigHash`/`savePegoutTxSigHashes`
@@ -2770,7 +3202,13 @@ fn emit_flyover_rejection_release<CTX: crate::RskContextTr>(
     let built = if input_redeems.iter().all(|r| *r == input_redeems.first().copied().unwrap_or(&[])) {
         let single = input_redeems.first().copied().unwrap_or(&[]);
         super::release_tx::build_empty_wallet_to(
-            &utxos, &refund_script, single, fee_per_kb, tx_version, is_segwit,
+            &utxos,
+            &refund_script,
+            single,
+            fee_per_kb,
+            tx_version,
+            is_segwit,
+            hardfork_cfg.has_rskip378(rsk_height),
         )?
     } else {
         build_flyover_empty_wallet_multi(
@@ -2780,6 +3218,7 @@ fn emit_flyover_rejection_release<CTX: crate::RskContextTr>(
             fee_per_kb,
             tx_version,
             is_segwit,
+            hardfork_cfg.has_rskip378(rsk_height),
         )?
     };
     if let Some(built) = built {
@@ -2826,6 +3265,7 @@ fn build_flyover_empty_wallet_multi(
     fee_per_kb: u64,
     version: i32,
     is_segwit: bool,
+    rskip378: bool,
 ) -> Result<Option<super::release_tx::BuiltPegout>, super::release_tx::UncountableSignatures> {
     use bitcoin::{
         absolute::LockTime, transaction::Version, Amount, OutPoint, Sequence, TxIn, TxOut, Witness,
@@ -2895,7 +3335,12 @@ fn build_flyover_empty_wallet_multi(
     }
     tx.output[0].value = Amount::from_sat(value);
 
-    if !super::release_tx::fill_inputs(&mut tx, input_redeems.iter().copied(), is_segwit) {
+    if !super::release_tx::fill_inputs(
+        &mut tx,
+        input_redeems.iter().copied(),
+        is_segwit,
+        rskip378,
+    ) {
         return Ok(None);
     }
     Ok(Some(super::release_tx::BuiltPegout { tx, used_utxos: utxos.to_vec() }))
@@ -3018,6 +3463,7 @@ pub fn release_btc<CTX: crate::RskContextTr>(
             fee_per_kb,
             hardfork_cfg.has_rskip271(block_number),
             segwit,
+            hardfork_cfg.has_rskip378(block_number),
             config,
         );
         let min_value = config.minimum_pegout_tx_value.max(require_funds_for_fee);
@@ -3179,6 +3625,8 @@ pub fn update_collections<CTX: crate::RskContextTr>(
     let block_number = revm::context_interface::Block::number(ctx.block()).to::<u64>();
     let use_tx_hash = hardfork_cfg.has_rskip146(block_number);
     let use_rskip271 = hardfork_cfg.has_rskip271(block_number);
+    // RSKIP378 holds every release this call builds to 90,000 vbytes.
+    let rskip378 = hardfork_cfg.has_rskip378(block_number);
 
     // rskj BridgeSupport.updateCollections logs an update_collections event;
     // the single-topic legacy format applies before RSKIP146, the Solidity
@@ -3287,6 +3735,11 @@ pub fn update_collections<CTX: crate::RskContextTr>(
                 let active_utxo_key =
                     active_federation_utxo_key(ctx, config, hardfork_cfg, block_number);
                 let mut available = load_utxos_at(ctx, active_utxo_key);
+                // The spend wallet leaves out a coinbase output below its
+                // maturity from RSKIP643; the stored set still holds it, and
+                // a release only ever removes what it spent.
+                let spend_chain_head =
+                    spend_wallet_chain_head(ctx, hardfork_cfg, block_number);
 
                 // rskj getActiveFederationWallet builds a FlyoverCompatibleBtcWallet:
                 // resolve a flyover UTXO's redeem per input (PUSH32 <hash> OP_DROP
@@ -3400,13 +3853,14 @@ pub fn update_collections<CTX: crate::RskContextTr>(
                         // this call, with no request processed (testnet
                         // #2,237,507).
                         match super::release_tx::complete_pegout_tx(
-                            &available,
+                            &spendable_utxos(&available, spend_chain_head),
                             &outputs,
                             &change_script,
                             redeem_for,
                             fee_per_kb,
                             tx_version,
                             is_segwit,
+                            rskip378,
                         )? {
                             Some(built) => {
                                 settle(
@@ -3439,13 +3893,14 @@ pub fn update_collections<CTX: crate::RskContextTr>(
                             })
                             .collect();
                         super::release_tx::build_pegout_tx(
-                            &available,
+                            &spendable_utxos(&available, spend_chain_head),
                             &outputs,
                             &change_script,
                             redeem_for,
                             fee_per_kb,
                             tx_version,
                             is_segwit,
+                            rskip378,
                         )
                     };
                     let mut batched: &[ReleaseRequest] = &pending;
@@ -3473,7 +3928,14 @@ pub fn update_collections<CTX: crate::RskContextTr>(
                         // inside settleReleaseRequest). Compute before `settle`
                         // consumes `built`. When RSKIP379 is active RSKIP271 is
                         // too, so only this batch path is ever reached.
-                        if hardfork_cfg.has_rskip379(block_number) {
+                        if hardfork_cfg.has_rskip643(block_number) {
+                            // RSKIP643 replaces the sighash index with one
+                            // keyed by the release's own txid, holding what
+                            // it pays back to a live federation.
+                            save_release_pending_utxos(
+                                ctx, &built.tx, config, hardfork_cfg, block_number,
+                            );
+                        } else if hardfork_cfg.has_rskip379(block_number) {
                             let sig_hash = {
                                 let redeem0 = redeem_for(&built.used_utxos[0]);
                                 first_input_sig_hash(
@@ -3567,6 +4029,7 @@ pub fn update_collections<CTX: crate::RskContextTr>(
             block_number,
             min_confirmations,
             loaded_pegouts,
+            hardfork_cfg.has_rskip559(block_number),
         );
 
         if let Some(pos) = confirmed_pos {
@@ -3803,7 +4266,9 @@ fn process_svp_fund_transaction_unsigned<CTX: crate::RskContextTr>(
     // otherwise; `first_input_sig_hash` then takes the segwit-serialized
     // preimage when the fund tx is segwit (§73) and the plain legacy sighash
     // otherwise. A segwit active federation makes both apply here.
-    if hardfork_cfg.has_rskip379(block_number) {
+    if hardfork_cfg.has_rskip643(block_number) {
+        save_release_pending_utxos(ctx, &built.tx, config, hardfork_cfg, block_number);
+    } else if hardfork_cfg.has_rskip379(block_number) {
         let redeem0 = built
             .tx
             .input
@@ -3964,6 +4429,7 @@ fn create_svp_spend_transaction<CTX: crate::RskContextTr>(
         proposed_threshold,
         proposed_format,
         config,
+        hardfork_cfg.has_rskip378(block_number),
     );
     let value_to_send = (value_to_proposed + value_to_flyover).saturating_sub(fees);
 
@@ -4014,10 +4480,14 @@ fn calculate_svp_spend_tx_fees<CTX: crate::RskContextTr>(
     proposed_threshold: usize,
     proposed_format: u64,
     config: &BridgeConstants,
+    rskip378: bool,
 ) -> u64 {
-    // calculatePegoutTxSize: a P2SH-P2WSH (format ≥ 4000) federation is sized as
-    // a segwit tx (witness-discounted vsize); otherwise as a legacy tx.
-    let size = if proposed_format >= 4000 {
+    // calculatePegoutTxSize: from RSKIP378 one estimator sizes every
+    // federation; before it the sizer went by the format, a P2SH-P2WSH one
+    // (format >= 4000) as a segwit tx and any other as a legacy tx.
+    let size = if rskip378 {
+        pegout_vsize_rskip378(proposed_redeem, proposed_script, proposed_threshold, 2, 1)
+    } else if proposed_format >= 4000 {
         pegout_tx_size_segwit(proposed_redeem, proposed_script, proposed_threshold, 2, 1)
     } else {
         pegout_tx_size_legacy(proposed_redeem, proposed_script, proposed_threshold, 2, 1)
@@ -4057,6 +4527,57 @@ fn pegout_tx_size_segwit(
     let total_size = base_size + signing_size + inputs * redeem.len();
     let tx_weight = total_size + 3 * base_size;
     tx_weight / 4
+}
+
+/// rskj `BridgeUtils.simulateSegwitPegoutVSize` (RSKIP378): one estimator
+/// for every federation, segwit or not. It lays out a representative
+/// transaction -- `inputs` inputs whose scriptSig is the 36-byte
+/// witness-program push and whose witness spends the federation's redeem
+/// script, `outputs` outputs paying the federation -- and sizes it with
+/// `estimateUnsignedSegwitTxVSize`.
+///
+/// Before RSKIP378 the sizer went by the federation's format, and the segwit
+/// branch of it left the inputs out of the base size altogether, which rskj
+/// calls a bug of its own. This replaces both branches.
+fn pegout_vsize_rskip378(
+    redeem: &[u8],
+    fed_script: &bitcoin::ScriptBuf,
+    threshold: usize,
+    inputs: usize,
+    outputs: usize,
+) -> usize {
+    const SEGWIT_COMPATIBLE_SCRIPT_SIG_SIZE: usize = 36;
+    let input: Vec<bitcoin::TxIn> = (0..inputs)
+        .map(|_| bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::all_zeros()),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::from_bytes(vec![
+                0;
+                SEGWIT_COMPATIBLE_SCRIPT_SIG_SIZE
+            ]),
+            sequence: bitcoin::Sequence::MAX,
+            witness: bitcoin::Witness::new(),
+        })
+        .collect();
+    let output: Vec<bitcoin::TxOut> = (0..outputs)
+        .map(|_| bitcoin::TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: fed_script.clone(),
+        })
+        .collect();
+    let tx = BtcTransaction {
+        version: bitcoin::transaction::Version(1),
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input,
+        output,
+    };
+    super::release_tx::unsigned_segwit_vsize(
+        &tx,
+        std::iter::repeat_n(redeem, inputs),
+        threshold,
+    )
 }
 
 /// rskj `BridgeUtils.calculateLegacyTxSize`: serialize a tx with `inputs`
@@ -4190,7 +4711,7 @@ pub(crate) fn multisig_tx_hash_without_signatures(
 /// stripped, which is the sighash the pegout's unsigned transaction was
 /// indexed by when it was created. `Ok(None)` where rskj answers empty, and
 /// `Err` where it throws past its `catch (IllegalArgumentException)`.
-fn sig_hash_for_pegout_index(tx: &BtcTransaction) -> Result<Option<[u8; 32]>, &'static str> {
+pub(crate) fn sig_hash_for_pegout_index(tx: &BtcTransaction) -> Result<Option<[u8; 32]>, &'static str> {
     use super::rskj_sender_compat as bitcoinj;
     let Some(first) = tx.input.first() else {
         return Ok(None);
@@ -4278,14 +4799,18 @@ fn build_svp_fund_transaction<CTX: crate::RskContextTr>(
             amount_satoshis: svp_fund_tx_outputs_value,
         },
     ];
+    // The SVP fund transaction is built from the active federation's spend
+    // wallet, which from RSKIP643 holds no immature coinbase output.
+    let spend_chain_head = spend_wallet_chain_head(ctx, hardfork_cfg, block_number);
     super::release_tx::complete_recipients_dont_pay_fees_tx(
-        &available,
+        &spendable_utxos(&available, spend_chain_head),
         &outputs,
         &change_script,
         redeem_for,
         fee_per_kb,
         2,
         is_segwit,
+        hardfork_cfg.has_rskip378(block_number),
     )
 }
 
@@ -4321,14 +4846,50 @@ fn build_svp_fund_transaction<CTX: crate::RskContextTr>(
 /// and `HashMap.putVal` doubled its table whenever one left it more than
 /// three quarters full (`walked_hashset_capacity`); `entries` holds them too.
 /// Returns the index into `entries`.
+///
+/// **From RSKIP559 none of that applies.** The pick is `min` by
+/// `Entry.BTC_TX_COMPARATOR` — the lexicographic unsigned-byte order of
+/// `btcTransaction.bitcoinSerialize()` — over the eligible entries, so the
+/// bucket walk, the capacity and the JVM go away entirely. That comparator
+/// is not new: `serialize_pegouts_waiting_for_confirmations` has always
+/// ordered the stored set by the same bytes, "to preserve order amongst
+/// different implementations of sets". The rule adopts it for the choice as
+/// well.
+///
+/// rskj reaches the same answer by a different route below the rule: rather
+/// than reproduce `HashSet` order, whose iteration changed between Java 17
+/// and Java 21, it looks the historic pick up in
+/// `HistoricalPegoutSelections*Constants` — 17 rows on mainnet, 57 on
+/// testnet — and falls back to `findFirst()` on a miss. rustock needs no
+/// such table: it computes the order instead of inheriting it, so a call the
+/// table never recorded is handled the same way as one it did.
 pub(crate) fn next_pegout_with_enough_confirmations(
     entries: &[PegoutWaitingForConfirmations],
     current_block: u64,
     min_confirmations: u64,
     loaded: usize,
+    rskip559: bool,
 ) -> Option<usize> {
     if entries.is_empty() {
         return None;
+    }
+
+    let has_enough = |entry: &PegoutWaitingForConfirmations| {
+        current_block
+            .checked_sub(entry.rsk_block_height)
+            .is_some_and(|d| d >= min_confirmations)
+    };
+
+    if rskip559 {
+        // `min_by` keeps the first of equal elements, and two entries cannot
+        // serialize alike: `PegoutsWaitingForConfirmations.add` refuses an
+        // entry whose BTC transaction equals one already held.
+        return entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| has_enough(entry))
+            .min_by(|(_, a), (_, b)| a.btc_tx_raw.cmp(&b.btc_tx_raw))
+            .map(|(index, _)| index);
     }
 
     let cap = walked_hashset_capacity(loaded, entries.len());
@@ -4343,11 +4904,10 @@ pub(crate) fn next_pegout_with_enough_confirmations(
     }
 
     // findFirst over the confirmation-filtered stream in iteration order.
-    buckets.into_values().flatten().find(|&i| {
-        current_block
-            .checked_sub(entries[i].rsk_block_height)
-            .is_some_and(|d| d >= min_confirmations)
-    })
+    buckets
+        .into_values()
+        .flatten()
+        .find(|&i| has_enough(&entries[i]))
 }
 
 /// Java `HashSet(Collection)` / `HashMap(int)` table capacity for a set built
@@ -4399,6 +4959,47 @@ fn pegout_entry_hash(entry: &PegoutWaitingForConfirmations) -> u32 {
     31u32.wrapping_mul(r).wrapping_add(long_hash_code)
 }
 
+/// rskj `BridgeUtils.calculateMigrationTransactionOutputsValues`: the values
+/// a migration pays the active federation from RSKIP455, where it moves its
+/// balance in several outputs rather than one (MTMU).
+///
+/// With `T = migrationValueForMultipleOutputs` (20 BTC) and
+/// `N = maxOutputsPerMigrationTransaction` (50):
+///
+/// * under `2T`, one output of everything, as before the rule;
+/// * at `N * T` or above, `N` outputs of `balance / N`, the last carrying the
+///   remainder too (`getEvenlyDistributedMigrationTransactionOutputs`);
+/// * in between, as many outputs of exactly `T` as fit, with whatever is left
+///   over added to the **last** of them
+///   (`getFixedValueMigrationTransactionOutputs`).
+///
+/// The fee comes out of these outputs afterwards (`recipientsPayFees`), so
+/// they sum to the whole balance.
+pub(crate) fn migration_output_values(balance: u64, config: &BridgeConstants) -> Vec<u64> {
+    let t = config.migration_value_for_multiple_outputs;
+    let n = config.max_outputs_per_migration_transaction as u64;
+    if balance < t.saturating_mul(2) {
+        return vec![balance];
+    }
+    if balance >= t.saturating_mul(n) {
+        let per_output = balance / n;
+        let remainder = balance % n;
+        let mut outputs = vec![per_output; (n - 1) as usize];
+        outputs.push(per_output + remainder);
+        return outputs;
+    }
+    let mut outputs = Vec::new();
+    let mut remaining = balance;
+    while remaining >= t {
+        outputs.push(t);
+        remaining -= t;
+    }
+    if remaining > 0 {
+        *outputs.last_mut().expect("balance >= 2T leaves an output") += remaining;
+    }
+    outputs
+}
+
 /// rskj `BridgeSupport.processFundsMigration`.
 fn process_funds_migration<CTX: crate::RskContextTr>(
     ctx: &mut CTX,
@@ -4448,21 +5049,49 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
     // its UTXO set to the first `maxInputsPerPegoutTransaction` entries
     // (`utxos.subList(0, limit)`, BridgeSupport.java:1249-1251, 312-323), so the
     // migration balance, fee floor, and coin selection only ever see those.
+    // RSKIP455 (cardamom1000) raises that cap: rskj
+    // `BridgeConstants.getMaxInputsPerMigrationTransaction(activations)` reads
+    // `legacyMaxInputsPerMigrationTransaction` (the peg-out cap: 50 on
+    // mainnet and testnet, 10 on regtest) below the rule and
+    // `maxInputsPerMigrationTransaction` (150 everywhere) from it.
+    let rskip455 = hardfork_cfg.has_rskip455(block_number);
+    let max_migration_inputs = if rskip455 {
+        config.max_inputs_per_migration_transaction
+    } else {
+        config.max_inputs_per_pegout_transaction
+    };
     let migration_utxos: Vec<super::storage::BridgeUtxo> = if hardfork_cfg.has_rskip294(block_number)
     {
         old_utxos
             .iter()
-            .take(config.max_inputs_per_pegout_transaction as usize)
+            .take(max_migration_inputs as usize)
             .cloned()
             .collect()
     } else {
         old_utxos.clone()
     };
+    // The spend wallet, which from RSKIP643 leaves out a coinbase output
+    // that has not matured: rskj caps the retiring wallet's UTXO list first
+    // (`subList(0, limit)`) and builds the wallet over what is left, so the
+    // cap counts an immature output even though the migration cannot spend
+    // it.
+    let spend_chain_head = spend_wallet_chain_head(ctx, hardfork_cfg, block_number);
+    let migration_utxos = spendable_utxos(&migration_utxos, spend_chain_head);
     let balance: u64 = migration_utxos.iter().map(|u| u.value_satoshis).sum();
     let fee_per_kb = get_effective_fee_per_kb(ctx, config);
 
-    let should_migrate = (in_migration_age && balance > fee_per_kb / 2)
+    // rskj `hasMinimumFundsToMigrate`: below RSKIP455 the balance has to beat
+    // half the fee per kilobyte (a guess at the fee of a 500-byte
+    // transaction); from it, any positive balance is tried, and a wallet that
+    // holds nothing but dust simply builds nothing.
+    let has_minimum_funds_to_migrate = if rskip455 {
+        balance > 0
+    } else {
+        balance > fee_per_kb / 2
+    };
+    let should_migrate = (in_migration_age && has_minimum_funds_to_migrate)
         || (past_migration_age && balance > 0);
+    let mut migration_tx_created = false;
     if should_migrate {
         // The retiring federation spends with the redeem of its STORED format
         // version (plain / NON_STANDARD_ERP / P2SH-ERP / P2SH-P2WSH-ERP), like
@@ -4535,29 +5164,56 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
         // createMigrationTransaction throws ("Retiring federation wallet cannot
         // be emptied"), as it throws where bitcoinj can't size an input.
         let dust = super::release_tx::min_non_dust_value(&active_script);
-        let mut target = balance;
-        let built: Result<super::release_tx::BuiltPegout, PrecompileError> = loop {
-            if target < dust {
-                break Err(PrecompileError::other(
-                    "createMigrationTransaction: the retiring federation's wallet cannot be emptied",
-                ));
-            }
-            let outputs = [super::release_tx::PegoutOutput {
-                script: active_script.clone(),
-                amount_satoshis: target,
-            }];
-            match super::release_tx::complete_pegout_tx(
+        let build_with = |outputs: &[super::release_tx::PegoutOutput]| {
+            super::release_tx::complete_pegout_tx(
                 &migration_utxos,
-                &outputs,
+                outputs,
                 &active_script,
                 redeem_for,
                 fee_per_kb,
                 migration_tx_version,
                 retiring_is_segwit,
-            ) {
-                Ok(Some(b)) => break Ok(b),
-                Ok(None) => target /= 2,
-                Err(e) => break Err(PrecompileError::from(e)),
+                hardfork_cfg.has_rskip378(block_number),
+            )
+        };
+        let built: Result<super::release_tx::BuiltPegout, PrecompileError> = if rskip455 {
+            // RSKIP455 `createMigrationTransaction`: one attempt, over the
+            // output list `BridgeUtils.calculateMigrationTransactionOutputsValues`
+            // splits the balance into, and no halving loop. A build that fails
+            // is not an error any more -- the round simply creates nothing,
+            // which is also what keeps the retiring federation alive below.
+            let outputs: Vec<super::release_tx::PegoutOutput> =
+                migration_output_values(balance, config)
+                    .into_iter()
+                    .map(|amount_satoshis| super::release_tx::PegoutOutput {
+                        script: active_script.clone(),
+                        amount_satoshis,
+                    })
+                    .collect();
+            match build_with(&outputs) {
+                Ok(Some(b)) => Ok(b),
+                Ok(None) => Err(PrecompileError::other(
+                    "createMigrationTransaction: no migration transaction was built",
+                )),
+                Err(e) => Err(PrecompileError::from(e)),
+            }
+        } else {
+            let mut target = balance;
+            loop {
+                if target < dust {
+                    break Err(PrecompileError::other(
+                        "createMigrationTransaction: the retiring federation's wallet cannot be emptied",
+                    ));
+                }
+                let outputs = [super::release_tx::PegoutOutput {
+                    script: active_script.clone(),
+                    amount_satoshis: target,
+                }];
+                match build_with(&outputs) {
+                    Ok(Some(b)) => break Ok(b),
+                    Ok(None) => target /= 2,
+                    Err(e) => break Err(PrecompileError::from(e)),
+                }
             }
         };
         // processFundsMigration lets what migrateFunds throws fail the call while
@@ -4565,15 +5221,22 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
         // throw, migrates nothing, and retires the federation all the same.
         let built = match built {
             Ok(built) => Some(built),
-            Err(_) if past_migration_age => None,
+            // From RSKIP455 `createMigrationTransaction` throws nothing: a
+            // build that does not succeed is reported as "not created" and
+            // the round ends quietly, inside the migration age as well as
+            // past it.
+            Err(_) if rskip455 || past_migration_age => None,
             Err(e) => return Err(e),
         };
+        migration_tx_created = built.is_some();
 
         if let Some(built) = built {
             // RSKIP379: settleReleaseRequest indexes every pegout — migrations
             // included — by the first-input sighash (segwit BIP-143 when the
             // retiring federation is P2SH-P2WSH; BridgeSupport.savePegoutTxSigHash).
-            if hardfork_cfg.has_rskip379(block_number) {
+            if hardfork_cfg.has_rskip643(block_number) {
+                save_release_pending_utxos(ctx, &built.tx, config, hardfork_cfg, block_number);
+            } else if hardfork_cfg.has_rskip379(block_number) {
                 let sig_hash = {
                     let redeem0 = redeem_for(&built.used_utxos[0]);
                     first_input_sig_hash(&built.tx, redeem0, built.used_utxos[0].value_satoshis)
@@ -4621,7 +5284,12 @@ fn process_funds_migration<CTX: crate::RskContextTr>(
         }
     }
 
-    if past_migration_age {
+    // rskj `shouldClearRetiredFederation`: below RSKIP455 the retiring
+    // federation is forgotten the first time the Bridge looks past the
+    // migration age, whatever was moved. From the rule it is only forgotten
+    // once a round builds nothing -- 150 inputs at a time may take several
+    // rounds to empty a large wallet, and the federation has to outlive them.
+    if past_migration_age && !(rskip455 && migration_tx_created) {
         // clearRetiredFederation: the old federation is gone for good. rskj
         // saveOldFederation writes the format-version cell on every save once
         // RSKIP123 is active — even this clearing one (the federation cell is
@@ -4725,6 +5393,55 @@ pub(crate) fn active_federation_utxo_key<CTX: crate::RskContextTr>(
         }
     }
     super::storage::new_federation_utxos_key(hardfork_cfg, block_number)
+}
+
+/// bitcoinj's `NetworkParameters.getSpendableCoinbaseDepth()`: a coinbase
+/// output is spendable only once its block is this many deep.
+const SPENDABLE_COINBASE_DEPTH: i32 = 100;
+
+/// rskj's spend wallets (`createUtxoProviderForSpendWallets`): the UTXOs a
+/// federation can actually spend, which leaves out a coinbase output that
+/// has not reached its maturity.
+///
+/// bitcoinj's `calculateAllSpendCandidatesFromUTXOProvider` computes
+/// `depth = chainHeight - output.getHeight() + 1` in `int` arithmetic and
+/// drops a coinbase whose depth is under `getSpendableCoinbaseDepth()`.
+/// Below RSKIP643 `RskUTXOProvider` answers `Integer.MAX_VALUE` for the
+/// chain head and every UTXO is stored with height zero, so that sum
+/// overflows to `Integer.MIN_VALUE` and **every** coinbase output is held
+/// immature forever. From the rule the real chain head is used and the
+/// height the UTXO was stamped with at registration decides; a UTXO
+/// registered before the rule kept height zero, so it now reads as older
+/// than the chain and becomes spendable.
+pub(crate) fn spendable_utxos(utxos: &[BridgeUtxo], chain_head: u32) -> Vec<BridgeUtxo> {
+    let chain_head = chain_head as i32;
+    utxos
+        .iter()
+        .filter(|utxo| {
+            if !utxo.coinbase {
+                return true;
+            }
+            let depth = chain_head
+                .wrapping_sub(utxo.height as i32)
+                .wrapping_add(1);
+            depth >= SPENDABLE_COINBASE_DEPTH
+        })
+        .cloned()
+        .collect()
+}
+
+/// The BTC chain head a spend wallet measures depth against: the real one
+/// from RSKIP643, and `Integer.MAX_VALUE` below it
+/// (`RskUTXOProvider::BTC_CHAIN_HEAD_HEIGHT_BEFORE_CARDAMOM`).
+fn spend_wallet_chain_head<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    hardfork_cfg: &RskHardforkConfig,
+    block_number: u64,
+) -> u32 {
+    if !hardfork_cfg.has_rskip643(block_number) {
+        return i32::MAX as u32;
+    }
+    load_chain_head(ctx).map(|h| h.height).unwrap_or(0)
 }
 
 fn load_utxos_at<CTX: crate::RskContextTr>(ctx: &mut CTX, key: &str) -> Vec<BridgeUtxo> {
@@ -6136,6 +6853,7 @@ fn regular_pegout_tx_size(
     num_sigs_required: u64,
     rskip271: bool,
     segwit: bool,
+    rskip378: bool,
 ) -> u64 {
     const INPUTS: u64 = 2;
     const OUTPUTS: u64 = 2;
@@ -6162,7 +6880,9 @@ fn regular_pegout_tx_size(
         INPUTS as usize,
         OUTPUTS as usize,
     );
-    let size = if segwit {
+    let size = if rskip378 {
+        pegout_vsize_rskip378(redeem, &fed_script, threshold, inputs, outputs)
+    } else if segwit {
         pegout_tx_size_segwit(redeem, &fed_script, threshold, inputs, outputs)
     } else {
         pegout_tx_size_legacy(redeem, &fed_script, threshold, inputs, outputs)
@@ -6178,9 +6898,11 @@ fn require_funds_for_fee(
     fee_per_kb: u64,
     rskip271: bool,
     segwit: bool,
+    rskip378: bool,
     config: &BridgeConstants,
 ) -> u64 {
-    let pegout_size = regular_pegout_tx_size(redeem, num_sigs_required, rskip271, segwit);
+    let pegout_size =
+        regular_pegout_tx_size(redeem, num_sigs_required, rskip271, segwit, rskip378);
     let base = fee_per_kb * pegout_size / 1000;
     base + base * config.minimum_pegout_value_percentage_to_receive_after_fee / 100
 }
@@ -6555,8 +7277,11 @@ fn estimated_fees_from_inputs_and_outputs_count<CTX: crate::RskContextTr>(
 
     // rskj BridgeUtils.calculatePegoutTxSize: from RSKIP271, which every
     // network activates before anything reaches here, the sizer goes by the
-    // federation's format, segwit for a P2SH-P2WSH ERP federation.
-    let size = if format >= 4000 {
+    // federation's format, segwit for a P2SH-P2WSH ERP federation; from
+    // RSKIP378 one estimator sizes them all.
+    let size = if hardfork_cfg.has_rskip378(block_number) {
+        pegout_vsize_rskip378(&redeem_script, &fed_script, threshold, inputs_count, outputs_count)
+    } else if format >= 4000 {
         pegout_tx_size_segwit(&redeem_script, &fed_script, threshold, inputs_count, outputs_count)
     } else {
         pegout_tx_size_legacy(&redeem_script, &fed_script, threshold, inputs_count, outputs_count)
@@ -6627,14 +7352,18 @@ fn simulate_pegout_fee<CTX: crate::RskContextTr>(
         amount_satoshis: estimated_next_amount,
     });
 
+    // The simulation builds from the spend wallet, which from RSKIP643
+    // leaves out a coinbase output below its maturity.
+    let spend_chain_head = spend_wallet_chain_head(ctx, hardfork_cfg, block_number);
     let Some(built) = super::release_tx::complete_pegout_tx(
-        &available,
+        &spendable_utxos(&available, spend_chain_head),
         &outputs,
         &change_script,
         redeem_for,
         fee_per_kb,
         tx_version,
         is_segwit,
+        hardfork_cfg.has_rskip378(block_number),
     )?
     else {
         return Ok(None);
@@ -8069,17 +8798,11 @@ mod tests {
         assert_eq!(items[2][0], 0x02, "third item should be hash2");
     }
 
-    /// rskj `getNextPegoutWithEnoughConfirmations` selects the first confirmed
-    /// entry in Java `HashSet` iteration order — not storage (btc-tx-sorted)
-    /// order. Groundtruth from RSK Mainnet block #3,345,557 (migration window):
-    /// two pegout entries share creation height 3,341,556 and both confirm at
-    /// this block (min 4000 confirmations), so the tie is broken purely by
-    /// HashSet bucket order. rskj moved the `a7c69a46…` input tx
-    /// (pegoutCreationRskTxHash `26dc74c8…`) into pegoutsWaitingForSignatures,
-    /// leaving the lexicographically-smaller `0260d432…` tx in the set. A naive
-    /// btc-tx-sorted selection would pick the wrong one and fork the chain.
-    #[test]
-    fn rskj_next_pegout_hashset_iteration_order_groundtruth() {
+    /// The two real peg-out entries of mainnet #3,345,557, with the eleven
+    /// fillers that give the set its true size. Returns the one rskj kept and
+    /// the one it promoted, which the two selection rules disagree about.
+    fn the_two_eligible_pegouts_of_3_345_557(
+    ) -> (Vec<u8>, Vec<u8>, Vec<PegoutWaitingForConfirmations>) {
         // The two real h=3,341,556 entries from the diverging cell at #3,345,557.
         // rskj-selected (moved to WFS): btc spends input a7c69a46…:1.
         let selected_btc = hex::decode(
@@ -8107,13 +8830,98 @@ mod tests {
             entries.push(mk(&[1, 0, 0, 0, i], 3_345_000));
         }
 
-        let pos = next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len())
+        (kept_btc, selected_btc, entries)
+    }
+
+    /// rskj `getNextPegoutWithEnoughConfirmations` selects the first confirmed
+    /// entry in Java `HashSet` iteration order — not storage (btc-tx-sorted)
+    /// order. Groundtruth from RSK Mainnet block #3,345,557 (migration window):
+    /// two pegout entries share creation height 3,341,556 and both confirm at
+    /// this block (min 4000 confirmations), so the tie is broken purely by
+    /// HashSet bucket order. rskj moved the `a7c69a46…` input tx
+    /// (pegoutCreationRskTxHash `26dc74c8…`) into pegoutsWaitingForSignatures,
+    /// leaving the lexicographically-smaller `0260d432…` tx in the set. A naive
+    /// btc-tx-sorted selection would pick the wrong one and fork the chain.
+    #[test]
+    fn rskj_next_pegout_hashset_iteration_order_groundtruth() {
+        let (_kept_btc, selected_btc, entries) = the_two_eligible_pegouts_of_3_345_557();
+
+        let pos =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), false)
             .expect("one confirmed entry");
         assert_eq!(
             entries[pos].btc_tx_raw, selected_btc,
             "must promote the a7c69a46… tx (HashSet bucket 9) like rskj, not the \
              lexicographically-smaller 0260d432… tx (bucket 20)"
         );
+    }
+
+    /// rskj's `getNextPegoutWithEnoughConfirmations_rskip559` against the same
+    /// mainnet groundtruth: from RSKIP559 the pick is `min` by
+    /// `BTC_TX_COMPARATOR`, so the very entry the bucket walk refused --
+    /// `0260d432…`, the lexicographically smaller of the two -- is the one
+    /// promoted. The two rules disagree on this real block, which is what
+    /// makes it worth pinning: a Cardamom node replaying #3,345,557 under the
+    /// new rule would pick the other transaction, and must not.
+    #[test]
+    fn rskip559_promotes_the_lexicographically_smallest_eligible_pegout() {
+        let (kept_btc, selected_btc, entries) = the_two_eligible_pegouts_of_3_345_557();
+
+        let legacy =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), false)
+                .expect("one confirmed entry");
+        let sorted =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), true)
+                .expect("one confirmed entry");
+
+        assert_eq!(entries[legacy].btc_tx_raw, selected_btc);
+        assert_eq!(
+            entries[sorted].btc_tx_raw, kept_btc,
+            "from RSKIP559 the comparator takes the smaller serialization"
+        );
+        assert_ne!(legacy, sorted, "the rules disagree here, which is the point");
+        // The comparator ignores the loaded count entirely: the HashSet
+        // capacity that decided the legacy pick has nothing left to decide.
+        for loaded in [0, 1, 12, 13, 24] {
+            assert_eq!(
+                next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, loaded, true),
+                Some(sorted)
+            );
+        }
+    }
+
+    /// rskj's `getNextPegout_rskip559_noEligibleEntries_returnsEmpty` and
+    /// `..._singleEligibleEntry_returnsIt`: confirmations are still the filter,
+    /// and the comparator only decides among what survives it.
+    #[test]
+    fn rskip559_still_promotes_nothing_until_an_entry_is_confirmed() {
+        let (kept_btc, selected_btc, entries) = the_two_eligible_pegouts_of_3_345_557();
+
+        // One block short of the 4,000 confirmations either entry needs.
+        assert_eq!(
+            next_pegout_with_enough_confirmations(&entries, 3_345_555, 4000, entries.len(), true),
+            None
+        );
+        // At the boundary both are eligible and the smaller serialization wins.
+        let both =
+            next_pegout_with_enough_confirmations(&entries, 3_345_556, 4000, entries.len(), true)
+                .expect("both confirmed");
+        assert_eq!(entries[both].btc_tx_raw, kept_btc);
+        // With only the larger one eligible, it is promoted despite its bytes.
+        let only_the_larger: Vec<_> = entries
+            .iter()
+            .filter(|e| e.btc_tx_raw != kept_btc)
+            .cloned()
+            .collect();
+        let one = next_pegout_with_enough_confirmations(
+            &only_the_larger,
+            3_345_557,
+            4000,
+            only_the_larger.len(),
+            true,
+        )
+        .expect("one confirmed entry");
+        assert_eq!(only_the_larger[one].btc_tx_raw, selected_btc);
     }
 
     /// rskj caches the pegouts-waiting-for-confirmations set as
@@ -8188,7 +8996,8 @@ mod tests {
         }
         assert_eq!(entries.len(), 13);
         assert_eq!(java_hashset_capacity(entries.len()), 32);
-        let pos = next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len())
+        let pos =
+            next_pegout_with_enough_confirmations(&entries, 3_345_557, 4000, entries.len(), false)
             .expect("one confirmed entry");
         assert_eq!(entries[pos].btc_tx_raw, selected_btc);
     }
@@ -8230,7 +9039,7 @@ mod tests {
         assert_eq!(entries.len(), 12);
         // n=12 → the HashSet(Collection) constructor pre-sizes to 32.
         assert_eq!(java_hashset_capacity(12), 32);
-        let pos = next_pegout_with_enough_confirmations(&entries, 3_344_303, 4000, entries.len())
+        let pos = next_pegout_with_enough_confirmations(&entries, 3_344_303, 4000, entries.len(), false)
             .expect("a confirmed entry");
         assert_eq!(
             entries[pos].btc_tx_raw, rskj_btc,
@@ -9162,12 +9971,12 @@ mod tests {
 
         // Post-RSKIP271: exact match against rskj's 2058.
         assert_eq!(
-            regular_pegout_tx_size(&redeem, threshold as u64, true, false),
+            regular_pegout_tx_size(&redeem, threshold as u64, true, false, false),
             2058
         );
 
         // Pre-RSKIP271: within 2% of the real-world 2076-byte tx.
-        let legacy = regular_pegout_tx_size(&redeem, threshold as u64, false, false) as i64;
+        let legacy = regular_pegout_tx_size(&redeem, threshold as u64, false, false, false) as i64;
         let orig = 2076i64;
         assert!(
             (orig - legacy).abs() as f64 <= orig as f64 * 0.02,
@@ -9185,7 +9994,7 @@ mod tests {
         let keys = genesis_federation_keys(&config);
         let threshold = keys.len() / 2 + 1;
         let redeem = build_federation_redeem_script(&keys, threshold);
-        let fee = require_funds_for_fee(&redeem, threshold as u64, 30_000, true, false, &config);
+        let fee = require_funds_for_fee(&redeem, threshold as u64, 30_000, true, false, false, &config);
         assert!(
             fee < config.minimum_pegout_tx_value,
             "require_funds_for_fee {fee} should be below {} so reason is LOW_AMOUNT",
@@ -9433,11 +10242,12 @@ mod tests {
         let utxos = [mk_utxo(1, 5_000_000), mk_utxo(2, 6_000_000)];
         let redeems_uniform: Vec<&[u8]> = vec![fly_a.as_slice(), fly_a.as_slice()];
         let multi =
-            build_flyover_empty_wallet_multi(&utxos, &redeems_uniform, &refund, 1000, 2, false)
+            build_flyover_empty_wallet_multi(&utxos, &redeems_uniform, &refund, 1000, 2, false, false)
                 .unwrap()
                 .expect("multi build");
         let single = crate::bridge::release_tx::build_empty_wallet_to(
             &utxos, &refund, &fly_a, 1000, 2, false,
+            false,
         )
         .unwrap()
         .expect("single build");
@@ -9453,7 +10263,7 @@ mod tests {
         // distinct content).
         let redeems_mixed: Vec<&[u8]> = vec![fly_a.as_slice(), fly_b.as_slice()];
         let mixed =
-            build_flyover_empty_wallet_multi(&utxos, &redeems_mixed, &refund, 1000, 2, false)
+            build_flyover_empty_wallet_multi(&utxos, &redeems_mixed, &refund, 1000, 2, false, false)
                 .unwrap()
                 .expect("mixed build");
         assert_eq!(mixed.tx.input.len(), 2);
@@ -9617,7 +10427,7 @@ mod tests {
             let mut ctx = queue_ctx();
             let hash = calculate_btc_tx_hash(tx);
             match validations_for_register_btc_transaction(
-                &mut ctx, &config, &cfg, &hash, height, pmt, tx,
+                &mut ctx, &config, &cfg, &hash, height, pmt, Some(tx),
             ) {
                 Ok(()) => ("valid", ""),
                 Err(Invalid::Swallowed(why)) => ("false", why),
@@ -10406,8 +11216,9 @@ mod tests {
             ],
         );
         let sig_hash = sig_hash_for_pegout_index(&tx).unwrap();
-        // Its change is registered as the federation's, and nothing is logged.
-        assert_eq!(registered(&tx, 350, sig_hash, None), (true, true, 0, 1));
+        // Its change is registered as the federation's, and the only thing
+        // logged is RSKIP643's `utxos_registered` for that change.
+        assert_eq!(registered(&tx, 350, sig_hash, None), (true, true, 1, 1));
         // As a peg-in it's turned down and refunded: marked processed, three
         // events (the refusal, the refund's request and its creation), and
         // nothing kept for the federation.
@@ -10563,6 +11374,40 @@ mod tests {
     fn unrefundable(tx: &BtcTransaction, reason: u64) -> (Vec<alloy_primitives::B256>, Vec<u8>) {
         let event = super::super::legacy_events::unrefundable_pegin(&btc_txid_event_bytes(tx), reason);
         (event.topics, event.data)
+    }
+
+    /// `utxos_registered` for the outputs of `tx` that pay the regtest
+    /// federation of `cfg`, as RSKIP643 logs them from cardamom1000. Built by
+    /// logging one into a scratch context: what these tests pin is that the
+    /// event is there and for which outputs, not its ABI, which
+    /// `events::tests` holds to rskj's layout.
+    fn utxos_registered(
+        tx: &BtcTransaction,
+        cfg: &RskHardforkConfig,
+    ) -> (Vec<alloy_primitives::B256>, Vec<u8>) {
+        let script = regtest_federation_script_for(cfg);
+        let paid: Vec<(u64, u64)> = tx
+            .output
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.script_pubkey == script)
+            .map(|(i, o)| (o.value.to_sat(), i as u64))
+            .collect();
+        let values: Vec<u64> = paid.iter().map(|&(value, _)| value).collect();
+        let indexes: Vec<u64> = paid.iter().map(|&(_, index)| index).collect();
+        let config = BridgeConstants::rskj_regtest();
+        let hash160: [u8; 20] = script.as_bytes()[2..22].try_into().expect("a P2SH script");
+        let address = super::super::governance::p2sh_base58_address(&hash160, &config);
+        let mut ctx = queue_ctx();
+        super::super::events::log_utxos_registered(
+            &mut ctx,
+            &btc_txid_event_bytes(tx),
+            &values,
+            &indexes,
+            &address,
+        );
+        let log = ctx.journal_mut().take_logs().remove(0);
+        (log.data.topics().to_vec(), log.data.data.to_vec())
     }
 
     fn pegin_btc(
@@ -10746,7 +11591,15 @@ mod tests {
         let tx = paying(&cfg);
         assert_eq!(
             registration(&tx, &cfg),
-            (true, true, vec![pegin_btc(RskAddress::from(destination), &tx, amount, 1)], 1)
+            (
+                true,
+                true,
+                vec![
+                    pegin_btc(RskAddress::from(destination), &tx, amount, 1),
+                    utxos_registered(&tx, &cfg),
+                ],
+                1
+            )
         );
     }
 
@@ -10765,7 +11618,10 @@ mod tests {
         let cfg = RskHardforkConfig::rskj_regtest();
         let tx = spend(vec![sender.clone()], &[(amount, regtest_federation_script_for(&cfg))]);
         let to = super::super::federation::rsk_address_from_public_key(&key).unwrap();
-        assert_eq!(registration(&tx, &cfg), (true, true, vec![pegin_btc(to, &tx, amount, 0)], 1));
+        assert_eq!(
+            registration(&tx, &cfg),
+            (true, true, vec![pegin_btc(to, &tx, amount, 0), utxos_registered(&tx, &cfg)], 1)
+        );
 
         let cfg = rskj_regtest_until(Fingerroot500);
         let tx = spend(vec![sender], &[(amount, regtest_federation_script_for(&cfg))]);
@@ -11100,7 +11956,9 @@ mod tests {
         assert_eq!(with_retired(&whole, &migrating), (true, false, 0, 0));
         let members = redeem_script_hash160(&standard);
         assert_eq!(with_retired(&members, &paying_nothing), (true, true, 0, 0));
-        assert_eq!(with_retired(&members, &migrating), (true, true, 0, 1));
+        // The migration's output to the federation is credited, which from
+        // RSKIP643 logs `utxos_registered`.
+        assert_eq!(with_retired(&members, &migrating), (true, true, 1, 1));
         let (script_sig, _) = super::super::release_tx::segwit_base_input(&erp, 2);
         let witness = bitcoin::Witness::from_slice(&[
             vec![],

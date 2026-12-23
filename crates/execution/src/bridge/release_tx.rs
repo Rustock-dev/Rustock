@@ -43,6 +43,57 @@ const REFERENCE_DEFAULT_MIN_TX_FEE: u64 = 5000;
 /// bitcoinj `BtcTransaction.MAX_STANDARD_TX_SIZE`.
 const MAX_STANDARD_TX_SIZE: usize = 100_000;
 
+/// rskj `ReleaseTransactionBuilder.MAX_STANDARD_TX_SIZE_ALLOWED`: Bitcoin's
+/// standard 100,000 vbytes less a 10,000-vbyte safety margin, the ceiling
+/// RSKIP378 holds every release transaction to.
+pub const MAX_RELEASE_TX_VSIZE: usize = MAX_STANDARD_TX_SIZE - 10_000;
+
+/// rskj `BridgeUtils.estimateSigningSizePerInput`: the witness stack one
+/// input of a federation spend will carry once it is signed, as an upper
+/// bound -- the item count, the CHECKMULTISIG dummy, `threshold` signatures
+/// at their longest, the OP_NOTIF branch flag, and the redeem script.
+fn signing_witness_bytes(threshold: usize, redeem: &[u8]) -> usize {
+    // OP_0 + threshold signature pushes + OP_NOTIF + the redeem script push.
+    let stack_items = 1 + threshold + 1 + 1;
+    // 73 bytes is the longest a DER signature runs without low-S, r and s
+    // each up to 33 bytes; its push prefix is one byte.
+    const SIGNATURE_LENGTH: usize = 73;
+    let signature_push = varint_len(SIGNATURE_LENGTH) + SIGNATURE_LENGTH;
+    varint_len(stack_items)
+        + 1 // the empty CHECKMULTISIG element: one zero length prefix
+        + signature_push * threshold
+        + 1 // the empty OP_NOTIF element
+        + varint_len(redeem.len())
+        + redeem.len()
+}
+
+/// rskj `BridgeUtils.estimateUnsignedSegwitTxVSize`: BIP141 virtual size of a
+/// release transaction before it is signed, `ceil(weight / 4)` over the
+/// witness-stripped serialization and the witness each input will carry.
+///
+/// RSKIP378 sizes every release this way, a federation spending without
+/// witnesses included: such a transaction's placeholder scriptSigs are
+/// counted in the base size *and* a witness is assumed on top of them, so
+/// the estimate is an upper bound rather than the size the transaction will
+/// have. rskj means it to be one.
+pub(crate) fn unsigned_segwit_vsize<'r>(
+    tx: &BtcTransaction,
+    redeems: impl IntoIterator<Item = &'r [u8]>,
+    threshold: usize,
+) -> usize {
+    let witness_data: usize = redeems
+        .into_iter()
+        .map(|redeem| signing_witness_bytes(threshold, redeem))
+        .sum();
+    // `getTransactionWithoutWitness(tx).bitcoinSerialize()`: the scriptSigs
+    // stay, the witnesses go.
+    let base_size = tx.base_size();
+    const SEGWIT_MARKER_AND_FLAG: usize = 2;
+    let total_size = base_size + SEGWIT_MARKER_AND_FLAG + witness_data;
+    let weight = total_size + 3 * base_size;
+    weight.div_ceil(4)
+}
+
 /// A recipient output for a peg-out transaction.
 pub struct PegoutOutput {
     pub script: ScriptBuf,
@@ -141,12 +192,14 @@ pub(super) fn fill_inputs<'r>(
     tx: &mut BtcTransaction,
     redeems: impl IntoIterator<Item = &'r [u8]>,
     is_segwit: bool,
+    rskip378: bool,
 ) -> bool {
     let within =
         |tx: &BtcTransaction| bitcoin::consensus::serialize(tx).len() <= MAX_STANDARD_TX_SIZE;
     if is_segwit && !within(tx) {
         return false;
     }
+    let mut filled = Vec::with_capacity(tx.input.len());
     for (input, redeem) in tx.input.iter_mut().zip(redeems) {
         let threshold = redeem_script_threshold(redeem);
         if is_segwit {
@@ -156,8 +209,27 @@ pub(super) fn fill_inputs<'r>(
         } else {
             input.script_sig = ScriptBuf::from_bytes(placeholder_scriptsig(redeem, threshold));
         }
+        filled.push(redeem.to_vec());
     }
-    is_segwit || within(tx)
+    if !(is_segwit || within(tx)) {
+        return false;
+    }
+    // RSKIP378 (`ReleaseTransactionBuilder.validateTx`), once `completeTx`
+    // has returned and the inputs carry what they will carry unsigned: the
+    // estimated virtual size must be within 90,000 vbytes. It is the only
+    // ceiling a P2SH-P2WSH federation's release meets, bitcoinj's own having
+    // been read before the inputs were filled.
+    if rskip378 {
+        let threshold = filled
+            .first()
+            .map(|redeem| redeem_script_threshold(redeem))
+            .unwrap_or(0);
+        let vsize = unsigned_segwit_vsize(tx, filled.iter().map(|r| &r[..]), threshold);
+        if vsize > MAX_RELEASE_TX_VSIZE {
+            return false;
+        }
+    }
+    true
 }
 
 /// Append a minimal data push to a script (bitcoinj `ScriptBuilder.data`).
@@ -262,6 +334,8 @@ pub fn complete_pegout_tx<'r, F>(
     fee_per_kb: u64,
     version: i32,
     is_segwit: bool,
+    // RSKIP378 is in force: the build is held to 90,000 vbytes.
+    rskip378: bool,
 ) -> Result<Option<BuiltPegout>, UncountableSignatures>
 where
     F: Fn(&BridgeUtxo) -> &'r [u8],
@@ -274,6 +348,7 @@ where
         fee_per_kb,
         version,
         is_segwit,
+        rskip378,
     )
     .map(Result::ok)
 }
@@ -299,6 +374,8 @@ pub fn build_pegout_tx<'r, F>(
     fee_per_kb: u64,
     version: i32,
     is_segwit: bool,
+    // RSKIP378 is in force: the build is held to 90,000 vbytes.
+    rskip378: bool,
 ) -> Result<Result<BuiltPegout, BuildRefusal>, UncountableSignatures>
 where
     F: Fn(&BridgeUtxo) -> &'r [u8],
@@ -438,6 +515,7 @@ where
                 &mut tx,
                 selected.iter().map(|(_, redeem)| *redeem),
                 is_segwit,
+                rskip378,
             ) {
                 return Ok(Err(BuildRefusal::ExceededMaxTransactionSize));
             }
@@ -463,6 +541,8 @@ pub fn complete_recipients_dont_pay_fees_tx<'r, F>(
     fee_per_kb: u64,
     version: i32,
     is_segwit: bool,
+    // RSKIP378 is in force: the build is held to 90,000 vbytes.
+    rskip378: bool,
 ) -> Result<Option<BuiltPegout>, UncountableSignatures>
 where
     F: Fn(&BridgeUtxo) -> &'r [u8],
@@ -561,6 +641,7 @@ where
                 &mut tx,
                 selected.iter().map(|(_, redeem)| *redeem),
                 is_segwit,
+                rskip378,
             ) {
                 return Ok(None);
             }
@@ -593,6 +674,8 @@ pub fn build_empty_wallet_to(
     fee_per_kb: u64,
     version: i32,
     is_segwit: bool,
+    // RSKIP378 is in force: the build is held to 90,000 vbytes.
+    rskip378: bool,
 ) -> Result<Option<BuiltPegout>, UncountableSignatures> {
     if utxos.is_empty() {
         return Ok(None);
@@ -650,7 +733,7 @@ pub fn build_empty_wallet_to(
     }
     tx.output[0].value = Amount::from_sat(value);
 
-    if !fill_inputs(&mut tx, std::iter::repeat(redeem_script), is_segwit) {
+    if !fill_inputs(&mut tx, std::iter::repeat(redeem_script), is_segwit, rskip378) {
         return Ok(None);
     }
     Ok(Some(BuiltPegout { tx, used_utxos: utxos.to_vec() }))
@@ -1390,6 +1473,7 @@ mod tests {
             5000,
             1,
             false,
+            false,
         )
         .unwrap()
         .expect("build");
@@ -1423,6 +1507,7 @@ mod tests {
                 100_000,
                 2,
                 segwit,
+                false,
             )
             .unwrap()
             .expect("build")
@@ -1454,6 +1539,7 @@ mod tests {
             |_| redeem.as_slice(),
             5000,
             1,
+            false,
             false,
         )
         .unwrap()
@@ -1503,6 +1589,7 @@ mod tests {
             5000,
             2,
             false,
+            false,
         )
         .unwrap()
         .expect("build");
@@ -1544,6 +1631,7 @@ mod tests {
         let build = |seg| {
             complete_recipients_dont_pay_fees_tx(
                 &utxos, &outputs, &p2sh(8), |_| redeem.as_slice(), 5000, 2, seg,
+                false,
             )
             .unwrap()
             .expect("build")
@@ -1575,6 +1663,7 @@ mod tests {
             5000,
             1,
             false,
+            false,
         )
         .unwrap()
         .is_none());
@@ -1591,6 +1680,7 @@ mod tests {
             |_| redeem.as_slice(),
             5000,
             1,
+            false,
             false,
         )
         .unwrap()
@@ -1619,7 +1709,7 @@ mod tests {
         // A pegout, whose recipients pay the fee.
         let pegout = |segwit| {
             let redeem_for = |_: &BridgeUtxo| redeem.as_slice();
-            complete_pegout_tx(&utxos, &to(p2pkh(7)), &p2sh(8), redeem_for, 5000, 2, segwit)
+            complete_pegout_tx(&utxos, &to(p2pkh(7)), &p2sh(8), redeem_for, 5000, 2, segwit, false)
                 .unwrap()
         };
         assert!(pegout(false).is_none());
@@ -1638,6 +1728,7 @@ mod tests {
                 5000,
                 2,
                 segwit,
+                false,
             )
             .unwrap()
         };
@@ -1648,7 +1739,7 @@ mod tests {
 
         // A refund, which empties what it is given.
         let refund = |segwit| {
-            build_empty_wallet_to(&utxos[..700], &p2pkh(7), &redeem, 5000, 2, segwit).unwrap()
+            build_empty_wallet_to(&utxos[..700], &p2pkh(7), &redeem, 5000, 2, segwit, false).unwrap()
         };
         assert!(refund(false).is_none());
         let built = refund(true).expect("a segwit refund");
@@ -1670,6 +1761,7 @@ mod tests {
             |_| redeem.as_slice(),
             5000,
             1,
+            false,
             false,
         )
         .unwrap()
@@ -1712,6 +1804,7 @@ mod tests {
             redeem_for,
             5000,
             1,
+            false,
             false,
         )
         .unwrap()
@@ -1766,7 +1859,7 @@ mod tests {
         let utxos = vec![utxo(1, 0, 92_345_185_965)];
         let to = |amount_satoshis| [PegoutOutput { script: p2pkh(7), amount_satoshis }];
         let pegout = |redeem: &[u8], amount| {
-            complete_pegout_tx(&utxos, &to(amount), &p2sh(8), |_| redeem, 100_000, 2, false)
+            complete_pegout_tx(&utxos, &to(amount), &p2sh(8), |_| redeem, 100_000, 2, false, false)
         };
         assert_eq!(pegout(hardcoded, 500_000).err(), Some(UncountableSignatures));
         assert!(pegout(&flyover, 500_000).expect("sized").is_some());
@@ -1782,9 +1875,10 @@ mod tests {
             100_000,
             2,
             false,
+            false,
         );
         assert_eq!(fund.err(), Some(UncountableSignatures));
-        let refund = build_empty_wallet_to(&utxos, &p2pkh(7), hardcoded, 100_000, 2, false);
+        let refund = build_empty_wallet_to(&utxos, &p2pkh(7), hardcoded, 100_000, 2, false, false);
         assert_eq!(refund.err(), Some(UncountableSignatures));
     }
 
@@ -1865,6 +1959,7 @@ mod tests {
             &redeem,
             500_000,
             1,
+            false,
             false,
         )
         .unwrap()
@@ -1948,6 +2043,7 @@ mod tests {
             &redeem,
             500_000, // mainnet genesis feePerKb
             1,       // pre-RSKIP201
+            false,
             false,
         )
         .unwrap()

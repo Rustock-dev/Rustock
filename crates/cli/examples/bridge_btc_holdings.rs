@@ -97,13 +97,20 @@ fn report(label: &str, utxos: &[BridgeUtxo], known: &BTreeMap<String, String>) {
     // Every outpoint, so the set can be diffed against the address's unspent
     // outputs on the Bitcoin side.  tx_hash is stored in display order.
     println!("  ---");
-    println!("  {:<64} {:>5} {:>18} {:>9}", "txid", "vout", "BTC", "btcHeight");
+    println!("  {:<64} {:>5} {:>18} {:>9} {:>9}", "txid", "vout", "BTC", "btcHeight", "coinbase");
     let mut listed: Vec<&BridgeUtxo> = utxos.iter().collect();
     listed.sort_by_key(|u| std::cmp::Reverse(u.value_satoshis));
     for u in listed {
-        println!("  {:<64} {:>5} {:>18.8} {:>9}",
-                 hexs(&u.tx_hash), u.vout, u.value_satoshis as f64 / SAT, u.height);
+        println!("  {:<64} {:>5} {:>18.8} {:>9} {:>9}",
+                 hexs(&u.tx_hash), u.vout, u.value_satoshis as f64 / SAT, u.height,
+                 if u.coinbase { "yes" } else { "no" });
     }
+
+    // From RSKIP643 a coinbase output is spendable only 100 BTC blocks deep;
+    // below it bitcoinj's depth overflows and holds every one of them immature.
+    let coinbase = utxos.iter().filter(|u| u.coinbase).count();
+    println!("  ---");
+    println!("  coinbase UTXOs  : {coinbase}");
 
     if !known.is_empty() {
         println!("  ---");
@@ -161,6 +168,9 @@ fn main() -> anyhow::Result<()> {
     let active_key = new_federation_utxos_key(&cfg, number);
     let active_raw = read_bridge_slot(&root, trie.as_ref(), active_key);
     let active = deserialize_utxo_list(&active_raw);
+    // The cell is one RLP list. A decoder that stops early on a tail it
+    // cannot read is silent, so the raw size is worth seeing beside the count.
+    println!("{active_key}: {} raw bytes -> {} UTXO(s)", active_raw.len(), active.len());
     let retiring = deserialize_utxo_list(&read_bridge_slot(
         &root,
         trie.as_ref(),

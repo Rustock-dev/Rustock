@@ -139,6 +139,123 @@ fn abi_single_dynamic(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// ABI-encode event data whose parameters are, in order, the `statics` (each
+/// already one 32-byte word) placed at their own head slots, and the
+/// `dynamics` (`bytes` / `string`), each a head offset and a tail.
+///
+/// `heads` gives the order: `None` takes the next dynamic, `Some(word)` is
+/// that static word.
+fn abi_event_data(heads: &[Option<[u8; 32]>], dynamics: &[&[u8]]) -> Vec<u8> {
+    let head_size = heads.len() * 32;
+    let mut tails = Vec::new();
+    let mut offsets = Vec::with_capacity(dynamics.len());
+    for data in dynamics {
+        offsets.push(head_size + tails.len());
+        // rskj's `SolidityType.BytesType.encode` sizes the data section as
+        // `((len - 1) / 32 + 1) * 32`, so an empty value still takes one
+        // zero word (see `abi_single_dynamic`).
+        let section = (((data.len() as i64 - 1) / 32 + 1) * 32) as usize;
+        tails.extend_from_slice(&u256_word(alloy_primitives::U256::from(data.len() as u64)));
+        let start = tails.len();
+        tails.extend_from_slice(data);
+        tails.resize(start + section, 0);
+    }
+    let mut out = Vec::with_capacity(head_size + tails.len());
+    let mut next = offsets.into_iter();
+    for head in heads {
+        match head {
+            Some(word) => out.extend_from_slice(word),
+            None => out.extend_from_slice(&u256_word(alloy_primitives::U256::from(
+                next.next().expect("a head slot per dynamic") as u64,
+            ))),
+        }
+    }
+    out.extend_from_slice(&tails);
+    out
+}
+
+/// `utxos_registered(bytes32 indexed btcTxHash, bytes outputValues, bytes
+/// outputIndexes, string federationBtcAddress)` — rskj `logUtxosRegistered`
+/// (RSKIP643, cardamom1000), fired whenever a live federation's UTXO set is
+/// credited, by `registerBtcTransaction` or by `registerPegoutTransaction`.
+///
+/// `outputValues` and `outputIndexes` are each the concatenation of the
+/// credited outputs' numbers as bitcoinj `VarInt`s, in matching order
+/// (`UtxoUtils.encodeOutpointValues` / `encodeOutputIndexes`).
+/// `federationBtcAddress` is the base58 address that was paid.
+pub fn log_utxos_registered<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    btc_tx_hash: &[u8; 32],
+    output_values_satoshis: &[u64],
+    output_indexes: &[u64],
+    federation_btc_address: &str,
+) {
+    emit_topics(
+        ctx,
+        vec![
+            solidity_topic("utxos_registered(bytes32,bytes,bytes,string)"),
+            B256::from_slice(btc_tx_hash),
+        ],
+        utxos_registered_data(
+            output_values_satoshis,
+            output_indexes,
+            federation_btc_address,
+            None,
+        ),
+    );
+}
+
+/// The data of `utxos_registered`, and of `flyover_utxos_registered` where a
+/// derivation hash is given.
+fn utxos_registered_data(
+    output_values_satoshis: &[u64],
+    output_indexes: &[u64],
+    federation_btc_address: &str,
+    flyover_derivation_hash: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let values: Vec<u8> = output_values_satoshis
+        .iter()
+        .flat_map(|&v| encode_varint(v))
+        .collect();
+    let indexes: Vec<u8> = output_indexes.iter().flat_map(|&v| encode_varint(v)).collect();
+    let mut heads = vec![None, None, None];
+    if let Some(hash) = flyover_derivation_hash {
+        heads.push(Some(hash));
+    }
+    abi_event_data(
+        &heads,
+        &[&values, &indexes, federation_btc_address.as_bytes()],
+    )
+}
+
+/// `flyover_utxos_registered(bytes32 indexed btcTxHash, bytes outputValues,
+/// bytes outputIndexes, string federationBtcAddress, bytes32
+/// flyoverDerivationHash)` — rskj `logFlyoverUtxosRegistered` (RSKIP643), the
+/// same event for the outputs a flyover peg-in paid, carrying the derivation
+/// hash they were paid under.
+pub fn log_flyover_utxos_registered<CTX: crate::RskContextTr>(
+    ctx: &mut CTX,
+    btc_tx_hash: &[u8; 32],
+    output_values_satoshis: &[u64],
+    output_indexes: &[u64],
+    federation_btc_address: &str,
+    flyover_derivation_hash: &[u8; 32],
+) {
+    emit_topics(
+        ctx,
+        vec![
+            solidity_topic("flyover_utxos_registered(bytes32,bytes,bytes,string,bytes32)"),
+            B256::from_slice(btc_tx_hash),
+        ],
+        utxos_registered_data(
+            output_values_satoshis,
+            output_indexes,
+            federation_btc_address,
+            Some(*flyover_derivation_hash),
+        ),
+    );
+}
+
 /// `update_collections(address sender)` — no indexed params.
 pub fn log_solidity_update_collections<CTX: crate::RskContextTr>(ctx: &mut CTX, sender: Address) {
     emit_topics(
@@ -1093,6 +1210,58 @@ mod tests {
             hex::encode(u256_word(alloy_primitives::U256::from(5_465_490u64))),
             "0000000000000000000000000000000000000000000000000000000000536592"
         );
+    }
+
+    /// rskj's `BridgeEventLoggerImplTest.LogUtxosRegisteredTest`: the
+    /// event's signature and the ABI layout of its three dynamic fields.
+    /// The values and the indexes are bitcoinj `VarInt`s in shortest form,
+    /// in matching order.
+    #[test]
+    fn utxos_registered_layout() {
+        // A bitcoin (0xfe and four bytes), and a value and an index on each
+        // of the other two VarInt boundaries.
+        let values = [100_000_000u64, 253, u64::from(u32::MAX) + 1];
+        let indexes = [0u64, 253, 65_535];
+        let data = utxos_registered_data(&values, &indexes, "2N1Tz", None);
+
+        let expected_values: Vec<u8> = [
+            &[0xfe, 0x00, 0xe1, 0xf5, 0x05][..],
+            &[0xfd, 0xfd, 0x00][..],
+            &[0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00][..],
+        ]
+        .concat();
+        let expected_indexes: Vec<u8> =
+            [&[0x00][..], &[0xfd, 0xfd, 0x00][..], &[0xfd, 0xff, 0xff][..]].concat();
+        let word = |i: usize| alloy_primitives::U256::from_be_slice(&data[i * 32..i * 32 + 32]);
+        // Three head slots, then each field as length + padded data.
+        assert_eq!(word(0), alloy_primitives::U256::from(96));
+        assert_eq!(word(1), alloy_primitives::U256::from(96 + 64));
+        assert_eq!(word(2), alloy_primitives::U256::from(96 + 128));
+        assert_eq!(word(3), alloy_primitives::U256::from(expected_values.len()));
+        assert_eq!(&data[128..128 + expected_values.len()], &expected_values[..]);
+        assert_eq!(word(5), alloy_primitives::U256::from(expected_indexes.len()));
+        assert_eq!(&data[192..192 + expected_indexes.len()], &expected_indexes[..]);
+        assert_eq!(word(7), alloy_primitives::U256::from(5u64));
+        assert_eq!(&data[256..261], b"2N1Tz");
+        assert_eq!(data.len(), 96 + 3 * 64);
+    }
+
+    /// The flyover variant carries a fourth field, the derivation hash,
+    /// which is static and so sits in its own head slot after the three
+    /// offsets.
+    #[test]
+    fn flyover_utxos_registered_carries_the_derivation_hash_in_the_head() {
+        let derivation_hash = [0x5fu8; 32];
+        let data = utxos_registered_data(&[1], &[0], "2N1Tz", Some(derivation_hash));
+        let word = |i: usize| alloy_primitives::U256::from_be_slice(&data[i * 32..i * 32 + 32]);
+        // Four head slots now, so the first tail starts at 128.
+        assert_eq!(word(0), alloy_primitives::U256::from(128));
+        assert_eq!(word(1), alloy_primitives::U256::from(128 + 64));
+        assert_eq!(word(2), alloy_primitives::U256::from(128 + 128));
+        assert_eq!(data[96..128], derivation_hash);
+        assert_eq!(data[128 + 31], 1, "one value, one byte");
+        assert_eq!(data[160], 1, "the value itself");
+        assert_eq!(data.len(), 128 + 3 * 64);
     }
 
     /// ABI layout of a single dynamic parameter (offset, length, padded data).

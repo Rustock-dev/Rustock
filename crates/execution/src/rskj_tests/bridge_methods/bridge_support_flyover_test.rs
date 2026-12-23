@@ -35,7 +35,7 @@ use crate::bridge::storage::{
 use crate::precompiles::BRIDGE_ADDR;
 use alloy_primitives::{Address, B256, U256};
 use bitcoin::hashes::Hash;
-use RskNetworkUpgrade::{Hop400, Iris300, Lovell700, Vetiver900};
+use RskNetworkUpgrade::{Cardamom1000, Hop400, Iris300, Lovell700, Vetiver900};
 
 const COIN: u64 = 100_000_000;
 const CENT: u64 = 1_000_000;
@@ -1252,5 +1252,179 @@ fn a_refund_built_for_a_p2sh_p2wsh_federation_carries_both_redeem_scripts_in_wit
         let program = [&[0x00, 0x20][..], &sha2::Sha256::digest(&redeem)].concat();
         let script = [&[program.len() as u8][..], &program].concat();
         assert_eq!(input.script_sig.as_bytes(), &script[..]);
+    }
+}
+
+/// rskj's `BridgeSupportFlyoverTest` RSKIP643 nests
+/// (`saveFlyover*FederationDataInStorage_*_shouldEmitFlyoverUtxosRegistered`
+/// and the `registerFlyoverBtcTransaction_*` ones): from Cardamom a flyover
+/// peg-in logs `flyover_utxos_registered`, one event per federation credited.
+///
+/// The event carries the **federation's own** address, not the derived P2SH
+/// the outputs actually paid — rskj passes `getActiveFederationAddress()` and
+/// `getRetiringFederationAddress()` to `logFlyoverUtxosRegistered`.
+mod flyover_utxos_registered {
+    use super::*;
+
+    /// A bitcoinj `VarInt` run: each value is 1, 3, 5 or 9 bytes.
+    fn varints(mut data: &[u8]) -> Vec<u64> {
+        let mut out = Vec::new();
+        while let Some((&first, rest)) = data.split_first() {
+            let (value, used) = match first {
+                0xfd => (u64::from(u16::from_le_bytes(rest[..2].try_into().unwrap())), 2),
+                0xfe => (u64::from(u32::from_le_bytes(rest[..4].try_into().unwrap())), 4),
+                0xff => (u64::from_le_bytes(rest[..8].try_into().unwrap()), 8),
+                n => (u64::from(n), 0),
+            };
+            out.push(value);
+            data = &rest[used..];
+        }
+        out
+    }
+
+    /// A dynamic field of the event's payload: its length word, then its bytes.
+    fn dynamic(data: &[u8], head: usize) -> &[u8] {
+        let at = U256::from_be_slice(&data[head * 32..head * 32 + 32]).to::<usize>();
+        let len = U256::from_be_slice(&data[at..at + 32]).to::<usize>();
+        &data[at + 32..at + 32 + len]
+    }
+
+    /// Every `flyover_utxos_registered` the call logged: the transaction hash
+    /// it is indexed by, the credited values and output indexes, the
+    /// federation address and the derivation hash.
+    fn logged(flyover: &Flyover) -> Vec<([u8; 32], Vec<u64>, Vec<u64>, String, [u8; 32])> {
+        use revm::context_interface::{ContextTr, JournalTr};
+        use sha3::Digest;
+        let topic: [u8; 32] = sha3::Keccak256::digest(
+            "flyover_utxos_registered(bytes32,bytes,bytes,string,bytes32)",
+        )
+        .into();
+        flyover
+            .bridge
+            .ctx
+            .journal()
+            .logs()
+            .iter()
+            .filter(|log| log.topics().first() == Some(&B256::from(topic)))
+            .map(|log| {
+                let data = log.data.data.as_ref();
+                (
+                    log.topics()[1].0,
+                    varints(dynamic(data, 0)),
+                    varints(dynamic(data, 1)),
+                    String::from_utf8(dynamic(data, 2).to_vec()).unwrap(),
+                    data[3 * 32..4 * 32].try_into().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// The base58 address of `keys`' federation's own P2SH.
+    fn address_of(flyover: &Flyover, keys: &[[u8; 33]]) -> String {
+        crate::bridge::governance::p2sh_base58_address(
+            &hash160(&redeem_script(keys)),
+            &flyover.bridge.constants,
+        )
+    }
+
+    /// A flyover peg-in paying `outputs`, at `last`.
+    fn peg_in(
+        last: RskNetworkUpgrade,
+        outputs: impl Fn(&Flyover) -> Vec<(u64, Vec<u8>)>,
+    ) -> (Flyover, bitcoin::Transaction) {
+        // Mainnet's federation activation age is 40,320 blocks from RSKIP383
+        // (lovell700), so the stored new federation — created at block zero —
+        // is the active one only from there on. Below that height the OLD
+        // federation is still the active one and the new one is not live.
+        let mut flyover = Flyover::new(Net::Mainnet, last, 40_320);
+        flyover.nothing_locked();
+        flyover.store(NEW, &active());
+        flyover.store(OLD, &retiring());
+        let tx = btc_tx(&outputs(&flyover), None);
+        // Past the peg-out transaction index's activation, as rskj's own
+        // later-fork tests do: below it a peg-in at a Bitcoin height the
+        // index does not cover is not taken.
+        let constants = &flyover.bridge.constants;
+        let height = constants.btc_height_when_pegout_tx_index_activates
+            + constants.pegout_tx_index_grace_period_in_btc_blocks;
+        flyover.chain(height, txid(&tx));
+        let raw = bitcoin::consensus::serialize(&tx);
+        let answer = flyover.register(&raw, i64::from(height), &one_leaf_tree(&txid(&tx)), true);
+        assert!(int_of(&answer) > 0, "peg-in not taken: {}", int_of(&answer));
+        (flyover, tx)
+    }
+
+    /// rskj's `..._withFundsSentToActiveFed_afterRSKIP643_shouldEmitFlyoverUtxosRegistered`.
+    #[test]
+    fn a_flyover_peg_in_to_the_active_federation_is_logged() {
+        let (flyover, tx) = peg_in(Cardamom1000, |f| vec![(COIN, f.pays(&active()))]);
+        let events = logged(&flyover);
+        assert_eq!(events.len(), 1);
+        let (hash, values, indexes, address, derivation) = &events[0];
+        assert_eq!(*hash, reversed(txid(&tx)));
+        assert_eq!(values, &vec![COIN]);
+        assert_eq!(indexes, &vec![0]);
+        assert_eq!(address, &address_of(&flyover, &active()));
+        assert_eq!(*derivation, flyover.derivation_hash());
+    }
+
+    /// rskj's `..._withFundsSentToActiveFed_beforeRSKIP643_shouldNotEmitFlyoverUtxosRegistered`.
+    #[test]
+    fn before_the_rule_a_flyover_peg_in_logs_nothing_of_the_kind() {
+        let (flyover, _) = peg_in(Vetiver900, |f| vec![(COIN, f.pays(&active()))]);
+        assert!(logged(&flyover).is_empty());
+    }
+
+    /// rskj's
+    /// `..._withFundsSentToActiveAndRetiringFed_afterRSKIP643_shouldEmitFlyoverUtxosRegisteredForEachFederation`:
+    /// one event per federation, each naming its own address.
+    #[test]
+    fn a_flyover_peg_in_to_both_federations_logs_one_event_for_each() {
+        let (flyover, _) = peg_in(Cardamom1000, |f| {
+            vec![
+                (COIN, f.pays(&active())),
+                (2 * COIN, f.pays(&retiring())),
+            ]
+        });
+        let events = logged(&flyover);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1, vec![COIN]);
+        assert_eq!(events[0].2, vec![0]);
+        assert_eq!(events[0].3, address_of(&flyover, &active()));
+        assert_eq!(events[1].1, vec![2 * COIN]);
+        assert_eq!(events[1].2, vec![1]);
+        assert_eq!(events[1].3, address_of(&flyover, &retiring()));
+    }
+
+    /// rskj's
+    /// `..._withMultipleUtxos_afterRSKIP643_shouldEmitFlyoverUtxosRegisteredWithAllUtxos`
+    /// and `..._withFundsSentToFedsAndOtherAddresses_...WithOnlyTheFederationsOutputs`:
+    /// every output the federation was paid is in the one event, and nothing
+    /// else is.
+    #[test]
+    fn the_event_carries_every_output_the_federation_was_paid_and_no_other() {
+        let other = p2sh_script(&[9; 20]);
+        let (flyover, _) = peg_in(Cardamom1000, |f| {
+            vec![
+                (COIN, f.pays(&active())),
+                (3 * COIN, other.clone()),
+                (2 * COIN, f.pays(&active())),
+            ]
+        });
+        let events = logged(&flyover);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, vec![COIN, 2 * COIN]);
+        assert_eq!(events[0].2, vec![0, 2]);
+    }
+
+    /// rskj's `..._withEmptyUtxos_afterRSKIP643_shouldNotEmitFlyoverUtxosRegistered`:
+    /// a peg-in that credits the retiring federation nothing logs one event,
+    /// not two.
+    #[test]
+    fn a_federation_credited_nothing_is_not_logged() {
+        let (flyover, _) = peg_in(Cardamom1000, |f| vec![(COIN, f.pays(&active()))]);
+        let events = logged(&flyover);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].3, address_of(&flyover, &active()));
     }
 }

@@ -46,6 +46,9 @@ pub(super) const MAINNET_LOVELL700: u64 = 7_338_024;
 pub(super) const MAINNET_REED800: u64 = 8_052_200;
 /// Mainnet's vetiver900, which brings RSKIP551.
 pub(super) const MAINNET_VETIVER900: u64 = 8_804_200;
+/// Mainnet's cardamom1000, which brings RSKIP378, RSKIP455, RSKIP559,
+/// RSKIP643 and RSKIP692.
+pub(super) const MAINNET_CARDAMOM1000: u64 = 9_583_600;
 /// Testnet's lovell700.
 pub(super) const TESTNET_LOVELL700: u64 = 6_110_487;
 
@@ -607,6 +610,9 @@ pub(super) enum Event {
     ReleaseRequested(u64),
     /// `pegout_transaction_created`.
     PegoutTransactionCreated,
+    /// `utxos_registered` (RSKIP643), the values and the output indexes it
+    /// says were credited, and the address they were paid at.
+    UtxosRegistered(Vec<u64>, Vec<u64>, String),
     /// Any other, by its first topic.
     Other([u8; 32]),
 }
@@ -634,11 +640,47 @@ pub(super) fn events_of(logs: &[revm::primitives::Log]) -> Vec<Event> {
                 Event::ReleaseRequested(word(data))
             } else if first == topic("pegout_transaction_created(bytes32,bytes)") {
                 Event::PegoutTransactionCreated
+            } else if first == topic("utxos_registered(bytes32,bytes,bytes,string)") {
+                let (values, indexes, address) = utxos_registered_data(data);
+                Event::UtxosRegistered(values, indexes, address)
             } else {
                 Event::Other(first)
             }
         })
         .collect()
+}
+
+/// The three dynamic fields of `utxos_registered`: the credited values and
+/// output indexes, each a run of bitcoinj `VarInt`s, and the base58 address
+/// of the federation that was paid.
+fn utxos_registered_data(data: &[u8]) -> (Vec<u64>, Vec<u64>, String) {
+    let at = |offset: usize| -> &[u8] {
+        let head = U256::from_be_slice(&data[offset..offset + 32]).to::<usize>();
+        let len = U256::from_be_slice(&data[head..head + 32]).to::<usize>();
+        &data[head + 32..head + 32 + len]
+    };
+    let varints = |mut bytes: &[u8]| {
+        let mut values = Vec::new();
+        while !bytes.is_empty() {
+            let (value, size) = match bytes[0] {
+                n @ 0..=0xfc => (u64::from(n), 1),
+                0xfd => (u64::from(u16::from_le_bytes([bytes[1], bytes[2]])), 3),
+                0xfe => (
+                    u64::from(u32::from_le_bytes(bytes[1..5].try_into().unwrap())),
+                    5,
+                ),
+                _ => (u64::from_le_bytes(bytes[1..9].try_into().unwrap()), 9),
+            };
+            values.push(value);
+            bytes = &bytes[size..];
+        }
+        values
+    };
+    (
+        varints(at(0)),
+        varints(at(32)),
+        String::from_utf8(at(64).to_vec()).expect("an address"),
+    )
 }
 
 /// What `registerBtcTransaction` left.
@@ -732,6 +774,89 @@ impl Registration {
         at_height
     }
 
+    /// rskj `registerPegoutTransaction` of the release whose hash is
+    /// `btc_txid` (display order, as bitcoinj holds a txid), proven by the
+    /// only block of its own at Bitcoin height `height`. The call's writes
+    /// are kept when it returns and dropped when it fails.
+    pub(super) fn register_pegout(&mut self, btc_txid: [u8; 32], height: u32) -> Outcome {
+        self.register_pegout_proving(btc_txid, height, Proof::Itself)
+    }
+
+    /// The same, with the proof deliberately wrong in one way or another.
+    pub(super) fn register_pegout_proving(
+        &mut self,
+        btc_txid: [u8; 32],
+        height: u32,
+        proof: Proof,
+    ) -> Outcome {
+        use crate::abi::encode::{self, Arg};
+        let internal = reversed(btc_txid);
+        let proven = match proof {
+            Proof::Itself | Proof::ShortOfConfirmations => internal,
+            Proof::AnotherTransaction => [0x5c; 32],
+        };
+        self.store_chain(height, proven);
+        // `store_chain` leaves the head exactly the network's confirmations
+        // above `height`, so claiming the transaction is two blocks higher
+        // leaves it one confirmation short.
+        let claimed = match proof {
+            Proof::ShortOfConfirmations => i64::from(height) + 2,
+            _ => i64::from(height),
+        };
+        let tree = one_leaf_tree(&proven);
+        let args = encode::args(&[
+            Arg::Word(btc_txid),
+            Arg::Word(encode::int(claimed)),
+            Arg::Bytes(&tree),
+        ]);
+        let tx_ctx = BridgeTxContext {
+            rsk_tx_hash: [0x7e; 32],
+            origin_tx_hash: [0x7e; 32],
+            ..Default::default()
+        };
+        self.ctx.chain_mut().raw_storage.commit_call();
+        let checkpoint = self.ctx.journal_mut().checkpoint();
+        let returned = crate::bridge::peg::register_pegout_transaction(
+            &mut self.ctx,
+            &args,
+            0,
+            &self.constants,
+            &self.cfg,
+            &tx_ctx,
+        )
+        .is_ok();
+        if returned {
+            self.ctx.chain_mut().raw_storage.commit_call();
+            self.ctx.journal_mut().checkpoint_commit();
+        } else {
+            self.ctx.chain_mut().raw_storage.discard_call();
+            self.ctx.journal_mut().checkpoint_revert(checkpoint);
+        }
+        self.outcome(returned, internal)
+    }
+
+    /// What the Bridge holds after a registration of the transaction whose
+    /// internal-order hash is `txid`.
+    fn outcome(&mut self, returned: bool, txid: [u8; 32]) -> Outcome {
+        let events = events_of(&self.ctx.journal_mut().take_logs());
+        let values = |utxos: Vec<crate::bridge::storage::BridgeUtxo>| {
+            utxos.iter().map(|utxo| utxo.value_satoshis).collect::<Vec<_>>()
+        };
+        let active =
+            crate::bridge::storage::load_federation_utxos(&mut self.ctx, &self.cfg, self.block);
+        let retiring = crate::bridge::storage::load_old_federation_utxos(&mut self.ctx);
+        let rskip146 = self.cfg.has_rskip146(self.block);
+        Outcome {
+            returned,
+            processed_at: crate::bridge::tx::get_btc_tx_processed_height(&mut self.ctx, &txid),
+            events,
+            active_utxos: values(active),
+            retiring_utxos: values(retiring),
+            refunds: crate::bridge::peg::load_pegout_confirmation_set(&mut self.ctx, rskip146)
+                .len(),
+        }
+    }
+
     /// rskj `registerBtcTransaction` of `tx`, in the only block of its own at
     /// Bitcoin height `height`, by an RSK transaction of its own. A transaction
     /// with witnesses is proven, as rskj proves one, by the root of its block's
@@ -800,6 +925,18 @@ impl Registration {
                 .len(),
         }
     }
+}
+
+/// How a `registerPegoutTransaction` call's partial merkle tree and height
+/// are made, for the ports of rskj's tests of each refusal.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Proof {
+    /// The tree proves the hash at the height given.
+    Itself,
+    /// The tree proves another transaction at that height.
+    AnotherTransaction,
+    /// The block is one short of the confirmations the network asks for.
+    ShortOfConfirmations,
 }
 
 /// Mainnet's `btcHeightWhenPegoutTxIndexActivates` and its
@@ -1363,6 +1500,16 @@ impl Collections {
         crate::bridge::storage::store_old_federation_utxos(&mut self.bridge.ctx, &utxos);
     }
 
+    /// Moves the Bridge to block `number`, the storage as it stands.
+    pub(super) fn at_block(&mut self, number: u64) {
+        self.bridge.ctx.block.number = U256::from(number);
+    }
+
+    /// `updateCollections`, and what it answered.
+    pub(super) fn try_update(&mut self) -> Result<(), PrecompileError> {
+        self.bridge.try_update_collections()
+    }
+
     /// `count` peg-out requests of half a bitcoin, each with its
     /// transaction's hash.
     pub(super) fn requests(&mut self, count: u8) {
@@ -1510,12 +1657,19 @@ impl Bridge {
     /// rskj `BridgeSupport.updateCollections`, called by the Bridge's
     /// transaction.
     pub(super) fn update_collections(&mut self) {
+        self.try_update_collections()
+            .expect("updateCollections answers");
+    }
+
+    /// [`Bridge::update_collections`], and what it answered: a migration that
+    /// cannot be built fails the call before RSKIP455.
+    pub(super) fn try_update_collections(&mut self) -> Result<(), PrecompileError> {
         let tx = BridgeTxContext {
             rsk_sender: self.caller,
             ..self.tx.clone()
         };
         crate::bridge::peg::update_collections(&mut self.ctx, 0, &self.constants, &self.cfg, &tx)
-            .expect("updateCollections answers");
+            .map(|_| ())
     }
 
     /// What `address` holds.

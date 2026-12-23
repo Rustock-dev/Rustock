@@ -982,12 +982,33 @@ impl RskPrecompileProvider {
             output: Bytes::new(),
         };
 
+        // RSKIP692 (cardamom1000): from activation a failing *direct* call to a
+        // precompile is an exceptional halt, so none of the settlements below
+        // applies to one. Each of them is a pre-692 reading of a failure --
+        // the invisible exception reporting *success* with its log kept, the
+        // flat parse-failure gas -- or a reading of a nested failure, which
+        // RSKIP692 leaves to RSKIP197. Falling past them reaches the halt at
+        // the end of this function, where the frame's rollback discards the
+        // state and the logs the precompile wrote before it failed.
+        let halts_direct_call = context.journal().depth() == 1
+            && self
+                .hardfork_cfg
+                .has_rskip692(context.block().number().to::<u64>());
+        if halts_direct_call && exec_result.is_err() {
+            // The BTC block store writes straight into the repository, and
+            // the transaction's track used to keep those however the call
+            // ended. The halt's rollback takes them with it now.
+            context.chain_mut().raw_storage.note_rskip692_halt();
+        }
+
         // rskj invisible exception (direct Bridge call, parse failure
         // post-RSKIP88): the CALL succeeds with the flat parse-failure gas,
         // empty output and no endowment; `RskHandler` reads the flag during
         // fee finalization to charge the sender the full gas limit.
         if let Err(e) = &exec_result {
-            if let Some(spent) = crate::bridge::invisible_exception_gas(e) {
+            if let Some(spent) =
+                crate::bridge::invisible_exception_gas(e).filter(|_| !halts_direct_call)
+            {
                 self.invisible_exception
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 // The CALL frame already transferred the endowment; rskj
@@ -1008,7 +1029,7 @@ impl RskPrecompileProvider {
             // A call that ends the contract that made it, in every era
             // (`bridge::CALLER_ABORT_MARKER`): `RskHandler` halts the contract
             // on the flag, as for a throw before RSKIP197 below.
-            if crate::bridge::ends_its_caller(e) {
+            if !halts_direct_call && crate::bridge::ends_its_caller(e) {
                 self.aborts_caller
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 let underflow = result.gas.record_cost(inputs.gas_limit);
@@ -1020,7 +1041,9 @@ impl RskPrecompileProvider {
             // `Program.executePrecompiledAndHandleError` consumes only
             // `requiredGas` and the CALL fails (pushes zero). Record that cost
             // and revert so the caller refunds the forwarded leftover.
-            if let Some(spent) = crate::bridge::internal_throw_gas(e) {
+            if let Some(spent) =
+                crate::bridge::internal_throw_gas(e).filter(|_| !halts_direct_call)
+            {
                 if !self.rskip197_active(context) {
                     crate::legacy_census::Legacy::PrecompileThrowBurnsCallerGas.hit();
                     // Before RSKIP197 (iris300) `Program.executePrecompiled`
@@ -1059,7 +1082,9 @@ impl RskPrecompileProvider {
             // CALL fails (pushes zero) and the caller CONTINUES (it is not a
             // propagating OOG). Map to a plain CALL revert with the forwarded
             // gas fully spent. (Program.java:1567-1573)
-            if let Some(consumed) = crate::bridge::insufficient_gas_consumed(e) {
+            if let Some(consumed) =
+                crate::bridge::insufficient_gas_consumed(e).filter(|_| !halts_direct_call)
+            {
                 let underflow = result.gas.record_cost(consumed);
                 assert!(underflow, "consumed gas is the forwarded gas_limit");
                 result.result = InstructionResult::Revert;
@@ -1296,7 +1321,7 @@ impl RskPrecompileProvider {
     /// null, and the call succeeds with nothing written.
     fn finish<CTX: crate::RskContextTr>(
         &self,
-        context: &CTX,
+        context: &mut CTX,
         addr: Address,
         gas_limit: u64,
         outcome: Outcome,
@@ -1343,9 +1368,26 @@ impl RskPrecompileProvider {
             Outcome::Threw { reason, .. } => {
                 tracing::debug!(target: "rustock::precompile", %addr, %reason, "precompile threw");
                 result.result = if context.journal().depth() == 1 {
-                    self.invisible_exception
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    InstructionResult::Revert
+                    // RSKIP692 (cardamom1000): a failing direct call to a
+                    // precompile is an exceptional halt, so the frame keeps
+                    // none of what it wrote and consumes the whole limit.
+                    // Before it, the throw is the invisible exception: the
+                    // CALL reports success and `RskHandler` charges the
+                    // sender the limit from the flag.
+                    if self
+                        .hardfork_cfg
+                        .has_rskip692(context.block().number().to::<u64>())
+                    {
+                        context.chain_mut().raw_storage.note_rskip692_halt();
+                        context
+                            .local_mut()
+                            .set_precompile_error_context(reason.to_string());
+                        InstructionResult::PrecompileError
+                    } else {
+                        self.invisible_exception
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        InstructionResult::Revert
+                    }
                 } else if self.rskip197_active(context) {
                     InstructionResult::Revert
                 } else {

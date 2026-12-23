@@ -2928,6 +2928,7 @@ mod partitioned_templates {
         use crate::hardfork::{ConsensusRule, RskNetworkUpgrade};
         let ending_at_fingerroot = |height: u64| {
             RskHardforkConfig::all_active(33)
+                .with_hardfork(RskNetworkUpgrade::Cardamom1000, None)
                 .with_hardfork(RskNetworkUpgrade::Arrowhead631, None)
                 .with_hardfork(RskNetworkUpgrade::Vetiver900, None)
                 .with_consensus_rule(ConsensusRule::Rskip536, None)

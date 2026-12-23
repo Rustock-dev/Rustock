@@ -339,3 +339,216 @@ Paths: rskj = `rsk-clients-lab/clients/rskj/rskj-core`, rustock = `rsk-clients-l
 | TxValidatorNotRemascTxValidatorTest.commonTx | covered | every admitted tx, e.g. `test_add_pending_transaction` (txpool.rs:1335) | |
 | EthereumImplTest.getGasPrice_returns_GasPriceTrackerValue_when_feeMarketWorking_is_true | covered | `test_eth_gas_price_uses_the_tracker` (crates/rpc/src/tests.rs:3546); impl `eth_gas_price` crates/rpc/src/eth.rs:95-110 | |
 | EthereumImplTest.getGasPrice_returns_correctedBestBlockValue_when_feeMarketWorking_is_false | covered | `test_eth_gas_price_returns_corrected_best_block_value_when_fee_market_is_not_working` (tests.rs:3561) plus `corrected_minimum_gas_price_truncates_like_rskj` (:3575); multiplier 1.1 const at eth.rs:114 (rskj test uses 1.2 via config; rustock hard-codes rskj's default, not configurable) | |
+
+## co.rsk.core.bc.transactionexecutor — RSKIP692 (Cardamom)
+
+rskj at 37db57eaf (PR #3833). The RSKIP carries eleven test vectors; the ports
+are in `crates/execution/src/rskj_tests/precompiles/rskip692/`.
+
+rskj's tests inject a test-only `FailingTestPrecompile` into the
+precompiled-contract set. rustock has no such hook and needs none for most of
+them: rskj's own cases send `0xdeadbeef` to the Bridge, which matches no
+method, declares 23,000 gas and then throws — a real failing direct call.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| PrecompiledContractExceptionActivationTest.bridgeCallThatThrowsBehavesPerActivation (vector 1) | covered | `a_bridge_call_that_throws_behaves_per_activation` |
+| PrecompiledContractExceptionActivationTest.directCallWithInsufficientGasChargesGasLimitRegardlessOfActivation (vector 8) | covered | `a_direct_call_without_enough_gas_charges_the_limit_either_way` |
+| PrecompiledContractExceptionActivationTest.invalidOpcodeChargesFullGasLimitRegardlessOfActivation (vector 3) | covered | `an_invalid_opcode_charges_the_full_limit_either_way` |
+| PrecompiledContractExceptionActivationTest.outOfGasLoopChargesFullGasLimitRegardlessOfActivation | covered | `an_out_of_gas_loop_charges_the_full_limit_either_way` |
+| PrecompiledContractExceptionActivationTest.revertReturnsUnusedGasRegardlessOfActivation (vector 4) | covered | `a_revert_returns_the_unused_gas_either_way` |
+| PrecompiledContractBlockGasTrackingTest.failedPrecompileGasAffectsWhetherNextTransactionFitsInBlock (vector 2) | covered | `the_gas_of_a_failed_precompile_decides_whether_the_next_transaction_fits` |
+| PrecompiledContractBlockGasTrackingTest.logOfFailedPrecompileCallIsInBlockBloomOnlyBeforeActivation (vector 6, block bloom) | gap | needs a precompiled contract that emits a log and then throws; no real one does, and rustock has no test-only precompile hook. The logs of a halted direct call are dropped with the frame's checkpoint, which `a_users_direct_remasc_call_halts_once_rskip692_is_in` and `a_direct_call_without_enough_gas_charges_the_limit_either_way` assert for the receipt |
+| FailingPrecompileDirectCallTest.storageWrittenBeforeFailureIsKeptOnlyBeforeActivation (vector 5) | covered | `a_transactions_own_bridge_call_keeps_the_btc_store_it_seeded_however_it_ends` (before) and `rskip692_discards_the_btc_store_a_failing_bridge_call_seeded` (from), both in `executor.rs` |
+| FailingPrecompileDirectCallTest.logEmittedBeforeFailureIsRecordedOnlyBeforeActivation (vector 6) | gap | same as the block-bloom row |
+| FailingPrecompileDirectCallTest.storageAndLogBeforeFailureAreKeptOnlyBeforeActivation (vector 7) | gap | same |
+| FailingPrecompileDirectCallTest.senderNonceAndFeeRemainAndValueStaysWithSender | covered | `a_direct_call_without_enough_gas_charges_the_limit_either_way` (nonce, balance), `transaction_fee_settlement_test` (fee) |
+| FailingPrecompileDirectCallTest.errorCodeOutputIsASuccessfulCall | not applicable | needs the test precompile's `RETURN_ERROR_CODE`; no real precompiled contract returns an error code and then matters here |
+| FailingPrecompileDirectCallTest.exceptionFromGasForDataPropagatesRegardlessOfActivation | covered | `blake2f_null_data_test` — rustock's `Outcome::Fatal` for a `getGasForData` that throws, which fails the block on either side |
+| FailingPrecompileDirectCallTest.jvmErrorFromExecutePropagatesRegardlessOfActivation | not applicable | a JVM `Error` has no Rust counterpart |
+| FailingPrecompileDirectCallTest.failedCallReportsErrorInTraceOnlyAfterActivation | gap | the trace's `error` field for a halted direct call is not asserted |
+| FailingPrecompileDirectCallTest.callWithInsufficientGasReportsOutOfGasInTrace | gap | same |
+| Rskip692BlockCrossingTest.failingBridgeCall_changesReceiptAndFeeAtActivation | covered | `a_failing_bridge_call_changes_receipt_and_fee_at_activation` |
+| Rskip692BlockCrossingTest.aNodeWithoutRskip692_rejectsTheActivationBlock | covered | `a_node_without_the_rule_reads_the_same_state_and_a_different_receipt` |
+| TransactionFeeSettlementTest.successWithRefundBelowTheCapReturnsTheRefund | covered | `a_success_with_a_refund_below_the_cap_returns_the_refund` |
+| TransactionFeeSettlementTest.successWithRefundAboveTheCapReturnsTheCappedRefund | covered | `a_success_with_a_refund_above_the_cap_returns_the_capped_refund` |
+| TransactionFeeSettlementTest.revertReturnsTheUnusedGas | covered | `a_revert_returns_the_unused_gas` |
+| TransactionFeeSettlementTest.exceptionalHaltChargesTheGasLimit | covered | `an_exceptional_halt_charges_the_gas_limit` |
+| TransactionFeeSettlementTest.failingPrecompileWithEnoughGasChargesTheGasLimit | covered | `a_failing_precompile_with_enough_gas_charges_the_gas_limit` |
+| TransactionFeeSettlementTest.precompileWithoutEnoughGasChargesTheGasLimit | covered | `a_precompile_without_enough_gas_charges_the_gas_limit` |
+| TransactionFeeSettlementTest.failedTransactionRejectsItsInternalTransactions | gap | rustock's execution result carries no internal-transaction list with a rejected flag; the list is a trace artefact there |
+| TransactionFeeSettlementTest.successfulTransactionKeepsItsInternalTransactions | gap | same |
+| RSKIP692 vectors 9 and 10 | not applicable | they need RSKIP545 (set-code transactions), which rustock does not implement |
+| RSKIP692 vector 11 (`eth_call`, `eth_estimateGas`) | partly covered | `a_failing_direct_call_is_an_error_for_a_local_call`, from activation only. Before it rustock answers a local failing direct call as a success where rskj reports the exception — a divergence older than this rule, in the RPC rather than in consensus |
+
+## co.rsk.peg.ReleaseTransactionBuilderTest — RSKIP378 (Cardamom)
+
+rskj at 37db57eaf (PRs #3594, #3602). The ports are in
+`crates/execution/src/rskj_tests/bridge_pegouts/rskip378_release_tx_size_test.rs`.
+
+rskj's tests drive `ReleaseTransactionBuilder` through a mocked wallet; the
+ports call rustock's builder directly with the same federation —
+`P2shP2wshErpFederationBuilder`'s default of twenty members, eleven
+signatures, mainnet's emergency keys — and assert the UTXO counts either side
+of each boundary, which is what rskj's constants are.
+
+Every one of rskj's constants is reproduced exactly, which is the evidence
+that the estimator matches: `P2SH_P2WSH_ERP_UTXO_COUNT_OVER_MAX_TX_SIZE_VETIVER`
+(2,438), `..._WHEN_ONE_OUTPUT` (184), `..._FLYOVER_..._WHEN_ONE_OUTPUT` (181),
+and the batched `@CsvSource` rows on both sides of the rule.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| buildBatchedPegouts_whenTxExceedsMaxTxSizeAllowed_preRSKIP378_... | covered | `before_rskip378_a_batched_pegout_stops_at_bitcoinjs_own_size` |
+| buildBatchedPegouts_whenTxIsAlmostExceedingMaxTxSizeAllowed_preRSKIP378_... | covered | same |
+| buildBatchedPegouts_whenTxExceedsMaxTxSizeAllowed_... (from activation) | covered | `from_rskip378_a_batched_pegout_stops_at_ninety_thousand_vbytes` |
+| buildBatchedPegouts_whenTxIsAlmostExceedingMaxTxSizeAllowed_... (from activation) | covered | same |
+| buildMigrationTransaction_whenTxExceedMaxTxSizeAllowed_preRSKIP378_... | covered | `a_migrations_single_output_moves_the_boundary` |
+| buildMigrationTransaction_whenTxIsAlmostExceedingMaxTxSizeAllowed_preRSKIP378_... | covered | same |
+| buildMigrationTransaction_whenTxExceedMaxTxSizeAllowed_... (from activation) | covered | same |
+| buildMigrationTransaction_whenTxIsAlmostExceedingMaxTxSizeAllowed_... (from activation) | covered | same |
+| buildMigrationTransaction_whenTxWithFlyoverUtxosExceedMaxTxSizeAllowed_... | covered | `a_flyover_redeem_costs_three_inputs_of_room` |
+| buildMigrationTransaction_whenTxWithFlyoverUtxosIsAlmostExceeding... | covered | same |
+| buildAmountTo_whenTxExceedsMaxTxSizeAllowed_... (standard multisig, 277) | gap | rskj runs it under iris300, so it is bitcoinj's own 100,000-byte ceiling rather than RSKIP378's; rustock's pre-378 path is covered by the vetiver rows above, at a federation whose boundary the ports pin exactly |
+| buildEmptyWalletTo_whenTxExceedsMaxTxSizeAllowed_... (three nested classes) | gap | the refund builder's own size ceiling, unchanged by RSKIP378 |
+
+## co.rsk.peg.BridgeUtilsTest / BridgeSupportProcessFundsMigrationTest — RSKIP455 (Cardamom)
+
+`BridgeUtilsTest.CalculateMigrationTransactionOutputsValuesTest` is ported
+whole: all twelve cases, with rskj's own boundaries (`T - 1`, `T`, `2T - 1`,
+`2T`, `2T + 1`, `3T - 1`, `3T`, `3T + 1`, `50T - 1`, `50T`, `50T + 1`, `100T`,
+`100T + 1`) against `bridge::peg::migration_output_values`.
+
+`BridgeSupportProcessFundsMigrationTest` is a 2,400-line class whose MTMU
+nests vary one dimension at a time (UTXO count × balance band × in-window or
+past the age). The ports take one case per behaviour the rule changes rather
+than the whole cross-product, each at mainnet's vetiver900 and cardamom1000
+so the contrast is the rule itself. They run the same twenty-member
+P2SH-P2WSH federation and the same 8,000-satoshi fee per kilobyte as rskj.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| CalculateMigrationTransactionOutputsValuesTest.WithValueBelowMTMUThreshold (3) | covered | `a_value_below_twice_the_multiple_outputs_value_is_one_output` |
+| ...WithValueBetweenMTMUAndLargeMTMUThreshold (6) | covered | `a_value_between_the_two_thresholds_is_outputs_of_the_multiple_outputs_value` |
+| ...WithValueAboveLargeMTMUThreshold (4) | covered | `a_value_at_fifty_times_the_multiple_outputs_value_is_fifty_even_outputs` |
+| duringMigration_preRSKIP455_withMoreUtxosThanMaxInputs_shouldCreateAMigrationTxEachTime | covered | `rskip455_raises_the_inputs_a_migration_takes_to_a_hundred_and_fifty` (the 50-input leg) |
+| duringMigration_aboveMaxInputsPerPegoutTx_shouldCreateAMigrationTxEachTime | covered | same (the 150-input leg) |
+| duringMigration_withOneUtxoBelowMTMUThresholdValue_shouldCreateMigrationTx | covered | `a_balance_below_the_threshold_migrates_in_one_output` |
+| duringMigration_withOneUtxoExactlyMTMUThresholdValue_shouldCreateMigrationTxWithMultipleOutputs | covered | `a_balance_at_the_threshold_migrates_in_two_outputs` |
+| duringMigration_withOneUtxoExactlyAtLargeMTMUThreshold_shouldCreateMigrationTxWithMaxOutputs | covered | `a_balance_at_fifty_times_the_value_migrates_in_fifty_outputs` |
+| duringMigration_preRSKIP455_withManyMinNonDustRetiringUtxos_whenMigrationBuildFails_shouldThrowIllegalStateException | covered | `rskip455_stops_a_migration_that_cannot_be_built_from_failing_the_call` |
+| duringMigration_postRSKIP455_withManyMinNonDustRetiringUtxos_whenMigrationBuildFails_shouldNotCreateMigrationTx | covered | same |
+| duringMigration_{pre,post}RSKIP455_withBalanceBelowMigrationCreationThreshold_shouldNotCreateMigrationTx | covered | `a_balance_under_half_the_fee_per_kilobyte_migrates_nothing_either_way` |
+| pastMigrationAge_preRSKIP455_withMoreUtxosThanMaxInputs_shouldCreateLastMigrationTxWithMaxInputsAndClearRetiringFedEvenIfUtxosRemain | covered | `rskip455_keeps_the_retiring_federation_until_a_round_creates_nothing` (the vetiver leg) |
+| pastMigrationAge_aboveMaxInputsPerPegoutTx_...AndClearRetiringFedOnceAllSpendableFundsAreMigrated (3 bands) | covered | same (the cardamom legs, three rounds) |
+| pastMigrationAge_withZeroBalance_shouldClearRetiringFedWithoutMigrationTx | covered | same (the third round) |
+| duringMigration_withZeroBalance / withNewFederationAgeBeforeMigrationBegins / withNoRetiringFederation | covered | `bridge_support_process_funds_migration_test` and the RSKIP294 ports before it |
+| the remaining MTMU nests (each band × {legacyMaxInputs+1, maxInputs, 2×maxInputs+1} UTXOs, in-window and past the age) | gap | the same three code paths with a different number of inputs; the cap and the split are pinned separately above |
+| duringMigration_withMaxInputsPerPegoutTxUtxos_allFlyover_shouldCreateMigrationTxWithMaxOutputs | gap | the flyover redeem's cost per input is pinned by `a_flyover_redeem_costs_three_inputs_of_room` (RSKIP378), not re-run here |
+| MigrationWithCoinbaseUtxo (6) | gap | RSKIP643, issue #448 |
+| P2shErpFederationTest / StandardMultisigFederationTest (pre-455 only) | covered | `bridge_support_process_funds_migration_test` |
+
+Beyond rskj: `the_largest_migration_rskip455_allows_fits_inside_rskip378s_ceiling`
+and `rskip378_leaves_a_fifty_output_migration_a_hundred_and_eighty_inputs`
+check the new cap against the ceiling the same fork brings: the stated
+margin of 49 inputs is really 30, which is a finding for the rskj
+developers rather than a defect here.
+
+## co.rsk.peg.BridgeSupportRegisterPegoutTransactionTest and the rest of RSKIP643 (Cardamom)
+
+RSKIP643 touches five rskj test classes. `BridgeSupportRegisterPegoutTransactionTest`
+is new and whole (31 cases); the other four grow nests around an existing
+subject — `BridgeUtilsTest.SpendWalletCoinbaseMaturity` (7),
+`BridgeSupportFlyoverTest`'s two event nests (18),
+`BridgeSupportRegisterBtcTransactionTest`'s index nests, and the SVP and
+batch-pegout cases in `BridgeSupportSvpTest` and `BridgeSupportReleaseBtcTest`.
+
+The ports are in `rskip643_register_pegout_test.rs` (13), the
+`flyover_utxos_registered` module of `bridge_support_flyover_test.rs` (5) and
+two payload-layout tests in `bridge::events`. They take one case per
+behaviour the rule decides rather than the whole cross-product, each at
+mainnet's vetiver900 and cardamom1000 where the rule is what changes.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| registerPegoutTransaction_withPegoutWithChangeToActiveFed_shouldRegisterChangeInActiveFed | covered | `a_releases_change_is_credited_to_the_active_federation` |
+| ...withPegoutToActiveFed_afterChangingToRetiringFed_shouldRegisterChangeInRetiringFed | covered | `change_paying_a_federation_that_has_since_retired_is_credited_there` |
+| ...withActiveAndRetiringFedsSharingScript_shouldRegisterChangeOnlyInActiveFed | covered | `a_script_both_federations_answer_to_is_credited_only_to_the_active_one` |
+| ...withPegoutWithMultipleRequests_shouldRegisterChangeInActiveFed | covered | `a_batch_paying_several_users_credits_its_one_change_output` |
+| ...withNoPendingUtxosForTxId_shouldNotRegister | covered | `a_hash_the_bridge_never_recorded_is_not_registered` |
+| ...withPegin_shouldNotRegister / withFlyoverPegin_shouldNotRegister / withCoinbaseToActiveFed_shouldNotRegister / withUnknownTx_shouldNotRegister | covered | same: none of them is in the index, which is the only thing the method consults |
+| ...withPegoutCreatedForVetiver_shouldNotRegister | covered | `a_release_built_before_the_rule_is_not_in_the_index` |
+| ...withPegoutWithoutChange_shouldNotRegister | covered | `a_release_without_change_is_not_recorded` |
+| ...withPegoutWithMaximumInputsAndOutputs_shouldRegisterChangeInActiveFed | gap | the input and output caps are pinned by the RSKIP378 and RSKIP455 ports; the crediting path does not vary with them |
+| ...withPegoutWithChangeBelowMinimumPeginValue_shouldRegisterChangeInActiveFed | gap | the minimum peg-in value is not consulted on this path at all |
+| ...withMigrationWithOneOutput / WithFixedValueOutputs / WithEvenlyDistributedOutputs_shouldRegisterMigratedUtxosInActiveFed (3) | gap | the three output shapes are `migration_output_values`, pinned whole by the RSKIP455 port; each is then one more entry in the same index |
+| ...withPegoutAlreadyProcessed_shouldNotRegisterAgain | covered | `a_release_is_registered_once` |
+| ...withPegoutAlreadyRegisteredThroughRegisterBtcTransaction_shouldNotRegisterAgain | covered | `register_btc_transaction_credits_a_recorded_release_from_the_index` followed by the same guard |
+| ...withSvpFundTx_whileSvpIsOngoing_shouldNotRegister | covered | `the_unsigned_svp_fund_transaction_cannot_be_registered_by_hash` |
+| ...withSvpSpendTx_whileSvpIsOngoing_shouldNotRegister | gap | the SVP spend transaction never goes through `settleReleaseRequest`, so it is never indexed and the method's first guard turns it away; not asserted |
+| ...withSvpFundTx_afterSvpProcessedFinished_shouldRegisterChangeInActiveFed | covered | the second half of `the_unsigned_svp_fund_transaction_cannot_be_registered_by_hash`: with the cell cleared, the same call registers |
+| ...withPegoutTx_whileSvpIsOngoing_shouldRegisterChangeInActiveFed | gap | an ongoing SVP does not enter this path |
+| ...withNegativeHeight / withNotEnoughConfirmations / withHeightOfOtherBlock / withHeightAboveBestChainHeight / withPmtNotContainingTxId / withWtxid_shouldNotRegister (6) | covered | `a_proof_that_does_not_stand_registers_nothing` over `Proof::{AnotherTransaction, ShortOfConfirmations}`; the validations themselves are the `registerBtcTransaction` ones, ported in `bridge_support_register_btc_transaction_test.rs` |
+| ...withExactlyMinimumConfirmations_shouldRegisterChangeInActiveFed | covered | `Proof::Itself` in the same test |
+| ...withPmtOfUnexpectedSize / withMalformedPmt_shouldThrowBridgeIllegalArgumentException (2) | covered | the same `Invalid::Thrown` path as `registerBtcTransaction`, ported there |
+| ...withHeightTooDeepToSearch_shouldThrowBlockStoreException | gap | rustock's block store answers `None` rather than throwing; the depth limit is pinned in the `registerBtcTransaction` port |
+| BridgeUtilsTest.SpendWalletCoinbaseMaturity (7) | covered | `rskip643_holds_a_coinbase_output_to_its_maturity`, all seven cases including both pre-rule ones |
+| BridgeSupportReleaseBtcTest.updateCollections_preRSKIP643_withCoinbaseUtxo_shouldNotCreatePegout | covered | same, as the selection rule the builders apply |
+| ...updateCollections_postRSKIP643_withCoinbaseUtxoRegisteredBeforeActivation_shouldCreatePegoutSpendingIt | covered | same (the height-zero case) |
+| ...updateCollections_preRSKIP643_shouldNotReadBtcChainHead | gap | rustock reads the stored chain head unconditionally and substitutes `Integer.MAX_VALUE` below the rule, so there is no read to count |
+| ...processPegoutsInBatch_withoutChange_afterRSKIP643_shouldSettleReleaseWithoutStoringFederationsPendingBtcUTXOs | covered | `a_release_without_change_is_not_recorded` |
+| BridgeSupportFlyoverTest: saveFlyover{Active,Retiring}FederationDataInStorage × {after, multipleUtxos, emptyUtxos, before} + ActiveAndRetiring (9) | covered | `a_flyover_peg_in_to_the_active_federation_is_logged`, `before_the_rule_...`, `a_flyover_peg_in_to_both_federations_logs_one_event_for_each`, `a_federation_credited_nothing_is_not_logged` |
+| ...registerFlyoverBtcTransaction_* event cases (9) | partly | `the_event_carries_every_output_the_federation_was_paid_and_no_other` covers the mixed-outputs case; the below-minimum and over-the-cap refusals are pinned by the RSKIP293/305 ports, which already assert that nothing is credited |
+| BridgeSupportRegisterBtcTransactionTest RSKIP643 nests (9 sites) | covered | `register_btc_transaction_credits_a_recorded_release_from_the_index`, `a_release_built_before_the_rule_is_not_in_the_index`, `rskip643_stamps_a_credited_utxo_with_its_bitcoin_height` |
+| BridgeSupportSvpTest RSKIP643 sites (5) | partly | the fund tx's exception is covered; the fund tx created before the rule and registered after it is a gap |
+| BridgeTest.registerPegoutTransaction_beforeRSKIP643_shouldThrowVMException | covered | the per-fork method sets in `bridge::mod`'s `method_table` tests, which name the method as Cardamom's addition |
+| federation.FederationChangeIT.changeFederation_success | gap | a single end-to-end integration test covering the whole federation change — pending federation, SVP, migration, registration — with no rustock equivalent at that scale |
+
+Beyond rskj: `utxos_registered_layout` and
+`flyover_utxos_registered_carries_the_derivation_hash_in_the_head` pin the
+ABI payload byte for byte, including the shortest-form `VarInt` encodings
+(`0xfd`, `0xfe`, `0xff`) of the values and output indexes.
+
+## co.rsk.peg.PegoutsWaitingForConfirmationsTest — RSKIP559 (Cardamom)
+
+From cardamom1000 `updateCollections` promotes the confirmed peg-out whose
+serialized Bitcoin transaction is lexicographically smallest
+(`Entry.BTC_TX_COMPARATOR`) rather than the first in Java `HashSet` iteration
+order. The comparator is not new: `serialize_pegouts_waiting_for_confirmations`
+has always ordered the stored set by those same bytes, "to preserve order
+amongst different implementations of sets". The rule adopts it for the choice.
+
+Most of rskj's new tests are about something rustock does not have. Below the
+rule rskj no longer reproduces `HashSet` order — its iteration changed between
+Java 17 and Java 21 — but looks the historic pick up in
+`HistoricalPegoutSelections{MainNet,TestNet,RegTest}Constants`, 17 rows on
+mainnet and 57 on testnet, falling back to `findFirst()` on a miss. rustock
+computes the order instead (`next_pegout_with_enough_confirmations`), so there
+is no dataset to test and a call the dataset never recorded is handled the
+same as one it did. The 17 mainnet rows were checked against this node rather
+than ported: every one resolves to a block between 3,334,327 and 7,073,815
+that rustock re-executed with matching state roots, two of them are the blocks
+the `HashSet` capacity rules were derived from, and the only row after
+RSKIP326 has its selection on chain, where rustock's own receipt names the
+same transaction the table holds.
+
+| rskj test | verdict | rustock test or reason |
+|---|---|---|
+| getNextPegoutWithEnoughConfirmation_multipleMatch_rskip559Off | covered | `before_rskip559_the_next_pegout_is_the_first_confirmed_one_the_set_walks_to`, against rskj's own `LEGACY_FIND_FIRST_HASH` |
+| getNextPegoutWithEnoughConfirmations_rskip559 | covered | `from_rskip559_the_next_pegout_is_the_smallest_confirmed_one_by_serialized_bytes`, against rskj's own `COMPARATOR_PICK_HASH` |
+| getNextPegout_rskip559_noEligibleEntries_returnsEmpty | covered | same test's block-9 leg, and `rskip559_still_promotes_nothing_until_an_entry_is_confirmed` |
+| getNextPegout_rskip559_singleEligibleEntry_returnsIt | covered | `rskip559_still_promotes_nothing_until_an_entry_is_confirmed` |
+| getNextPegout_rskip559_ignoresHistoricalSelection | n/a | there is no dataset to ignore |
+| getNextPegout_beforeRskip559_{multipleEligible_usesHistoricalSelection, datasetMiss_fallsBackToFindFirst, emptyDataset_fallsBackToFindFirst, datasetMiss_singleEligible_returnsIt, historicalSelectionIsTheOnlyEligibleEntry_returnsIt} (5) | n/a | all describe the dataset lookup. The behaviour they protect — the pre-rule pick — is pinned directly against mainnet by `rskj_next_pegout_hashset_iteration_order_groundtruth` (#3,345,557) and the capacity tests (#3,344,303) |
+| getNextPegout_beforeRskip559_historicalSelection{NotEligible, WithNoEligibleEntries, DiffersFromTheOnlyEligibleEntry}_throws (3) | n/a | the `IllegalStateException` guards a stale dataset row; with no dataset there is no row to be stale |
+| entryComparators | covered | `rskj_pegouts_waiting_for_confirmations_{legacy,with_hash}_roundtrip` already pin the comparator as the storage order |
+| HistoricalPegoutSelectionsConstantsTest (11) | n/a | pins the dataset's size, digest and immutability |
+| BridgeSupportProcessConfirmedPegoutsTest.updateCollections_fromRskip559_whenSeveralPegoutsAreConfirmable_shouldConfirmTheFirstInTheDeterministicOrder | covered | `from_rskip559_update_collections_takes_the_smallest_confirmed_pegout`, end to end over mainnet's two peg-outs of #3,344,303 |
+| ...whenCalledRepeatedly_shouldConfirmOnePegoutPerCallInTheDeterministicOrder | gap | one promotion per call is pinned by the existing `updateCollections` ports; the order across calls is the same comparator applied again |
+| ...beforeRskip559_* (3) | n/a | the dataset again |
+
+Beyond rskj: `rskip559_promotes_the_lexicographically_smallest_eligible_pegout`
+runs both rules over the real entries of mainnet #3,345,557 and asserts they
+*disagree* — the bucket walk takes `a7c69a46…`, the comparator the smaller
+`0260d432…` — so a Cardamom node replaying that block under the wrong rule
+fails the test rather than the chain.
