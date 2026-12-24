@@ -305,6 +305,14 @@ struct Census {
     missing: AtomicU64,
     /// Addresses with a reachable target byte, and where.
     hits: Mutex<Vec<(Vec<u8>, usize, u8)>>,
+    /// Set by `--nonce-out`: whether to fill `all_contracts`.
+    collect_all: bool,
+    /// Every contract: address, code length, whether a target opcode is
+    /// reachable in it. Collected so a question about *all* contracts -- how
+    /// many sit at nonce zero -- is answerable from this one walk instead of a
+    /// second one. Only filled when `--nonce-out` asks for it, because it is
+    /// the one accumulator that grows with the contract count.
+    all_contracts: Mutex<Vec<(Vec<u8>, usize, bool)>>,
     /// Occurrences anywhere in code, reachable or not. The contrast is the
     /// point: it shows how wrong a plain byte scan would have been.
     present_anywhere: Mutex<HashMap<u8, u64>>,
@@ -429,7 +437,9 @@ fn main() -> Result<()> {
         targets.iter().map(|o| format!("0x{o:02x}")).collect::<Vec<_>>().join(" ")
     );
 
-    let census = Arc::new(Census::default());
+    let nonce_out = flag("nonce-out");
+    let census =
+        Arc::new(Census { collect_all: nonce_out.is_some(), ..Default::default() });
     // Work-stealing over subtrees rather than a pre-computed shard split: the
     // trie is deeply uneven, and the cost here is random reads, so idle
     // workers matter more than lock contention on a stack touched once per
@@ -562,6 +572,10 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(dir) = nonce_out.as_deref() {
+        write_nonce_lists(dir, block, &root, &root_bytes, store.as_ref(), &census, &targets)?;
+    }
+
     println!();
     if missing > 0 {
         println!(
@@ -595,6 +609,84 @@ fn main() -> Result<()> {
 /// Termination: a worker that finds the stack empty announces itself idle and
 /// waits; when every worker is idle at once there is no outstanding node that
 /// could queue more, so the walk is over.
+/// How many contracts sit at nonce zero, and which of those can reach a target
+/// opcode.
+///
+/// The nonce is not on the walk's path: a code leaf is `account_key || 0x80`,
+/// so the address is in hand but the account record is a separate key. Rather
+/// than carry every account's nonce down the walk -- which would mean holding
+/// state for every account on the chain, not just the contracts -- each
+/// contract is looked up afterwards. One trie descent per contract, and there
+/// are far fewer contracts than accounts.
+fn write_nonce_lists(
+    dir: &str,
+    block: u64,
+    root: &alloy_primitives::B256,
+    root_bytes: &[u8],
+    store: &dyn TrieStore,
+    census: &Census,
+    targets: &[u8],
+) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let node = TrieNode::from_message(root_bytes, store);
+    let mut all = census.all_contracts.lock().unwrap().clone();
+    all.sort();
+
+    let mut zero: Vec<(String, usize, bool)> = Vec::new();
+    let mut nonzero = 0u64;
+    let mut no_account = 0u64;
+    for (addr, len, hit) in &all {
+        let key = rustock_trie::account_key_from_bytes(addr);
+        let Some(v) = node.get(&rustock_trie::TrieKeySlice::from_key(&key), store) else {
+            no_account += 1;
+            continue;
+        };
+        match rustock_trie::AccountState::decode(&v) {
+            Ok(acct) if acct.nonce.is_zero() => zero.push((
+                format!("0x{}", addr.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                *len,
+                *hit,
+            )),
+            Ok(_) => nonzero += 1,
+            Err(_) => no_account += 1,
+        }
+    }
+
+    let ops: String = targets.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(",");
+    let p1 = format!("{dir}/zero-nonce-contracts-{block}.txt");
+    let mut f = std::fs::File::create(&p1)?;
+    writeln!(f, "# contracts (accounts with code) at nonce 0, block #{block}")?;
+    writeln!(f, "# stateRoot {root:?}")?;
+    writeln!(f, "# address code_len_bytes reaches_any_of[{ops}]")?;
+    for (a, l, h) in &zero {
+        writeln!(f, "{a} {l} {h}")?;
+    }
+
+    let p2 = format!("{dir}/zero-nonce-with-op-{block}.txt");
+    let mut f2 = std::fs::File::create(&p2)?;
+    writeln!(f2, "# of those, the ones that can reach one of [{ops}]")?;
+    writeln!(f2, "# reachable per the EVM's own linear decode: push immediates,")?;
+    writeln!(f2, "# the metadata trailer and dead regions are excluded")?;
+    writeln!(f2, "# address code_len_bytes")?;
+    let with_op: Vec<&(String, usize, bool)> = zero.iter().filter(|(_, _, h)| *h).collect();
+    for (a, l, _) in &with_op {
+        writeln!(f2, "{a} {l}")?;
+    }
+
+    println!();
+    println!("contracts         {}", all.len());
+    println!("  nonce 0         {}", zero.len());
+    println!("  nonce > 0       {nonzero}");
+    if no_account > 0 {
+        println!("  no account record {no_account}");
+    }
+    println!("of the nonce-0 contracts, {} can reach [{ops}]", with_op.len());
+    println!("wrote {p1}");
+    println!("wrote {p2}");
+    Ok(())
+}
+
 fn worker(
     work: &Mutex<Vec<(B256Like, Path)>>,
     census: &Census,
@@ -682,6 +774,13 @@ fn push_node(
                             }
                         }
                         let hits = reachable_hits(&code, targets);
+                        if census.collect_all {
+                            census.all_contracts.lock().unwrap().push((
+                                addr.clone(),
+                                code.len(),
+                                !hits.is_empty(),
+                            ));
+                        }
                         if !hits.is_empty() {
                             let mut h = census.hits.lock().unwrap();
                             for (pc, op) in hits {
