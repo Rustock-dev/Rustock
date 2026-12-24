@@ -30,7 +30,7 @@ pub const GAS_ESTIMATION_CAP: u64 = 6_800_000;
 /// before the method runs. `None` for `null`, which reaches the method as no
 /// arguments at all: it throws when it comes to read them, and nothing
 /// catches that.
-fn call_arguments(params: &Value) -> Result<Option<CallArguments>, Refusal> {
+pub(crate) fn call_arguments(params: &Value) -> Result<Option<CallArguments>, Refusal> {
     match params.get(0) {
         None => Err((
             INVALID_PARAMS,
@@ -218,7 +218,7 @@ fn estimate_by_binary_search(
 /// `ReversibleTransactionExecutor` builds it; a local call doesn't check it.
 /// A call that names no sender is from rskj's null address
 /// (`getFromAddress`), which no transaction is ever from: its nonce is 0.
-fn build_call_tx(
+pub(crate) fn build_call_tx(
     req: &CallRequest,
     root: &rustock_trie::TrieNode,
     state: &RpcState,
