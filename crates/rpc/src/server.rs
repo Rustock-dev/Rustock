@@ -19,6 +19,7 @@ use tracing::info;
 use crate::evm;
 use crate::txpool;
 use crate::types::*;
+use crate::estimate_nodes;
 use crate::{admin, call, debug, eth, logs, mnr, net, proof, rsk, sco, sign, state, trace, tx, web3};
 
 /// Trait for submitting raw transactions, allowing the RPC layer to use
@@ -354,7 +355,12 @@ static HEAVY_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
 /// stop every timer, the accept loop and block following along with them.
 /// (Mainnet, 2026-11-08: the node went silent mid-batch and did not recover.)
 fn is_heavy(method: &str) -> bool {
-    matches!(method, "eth_call" | "eth_estimateGas")
+    matches!(
+        method,
+        // Executes a transaction, and additionally records every node it
+        // read, so it is at least as expensive as the estimate it wraps.
+        "eth_call" | "eth_estimateGas" | "rsk_estimateGasWithNodes"
+    )
 }
 
 /// Runs a CPU-bound call off the async runtime, under a concurrency limit and
@@ -398,10 +404,12 @@ async fn dispatch_heavy(state: &RpcState, req: JsonRpcRequest) -> JsonRpcRespons
         // ends — not when the caller gives up. Otherwise a timed-out call
         // would free a slot while still burning a core.
         let _permit = permit;
-        if method == "eth_call" {
-            call::eth_call(call_id, &params, &st)
-        } else {
-            call::eth_estimate_gas(call_id, &params, &st)
+        match method.as_str() {
+            "eth_call" => call::eth_call(call_id, &params, &st),
+            "rsk_estimateGasWithNodes" => {
+                estimate_nodes::rsk_estimate_gas_with_nodes(call_id, &params, &st)
+            }
+            _ => call::eth_estimate_gas(call_id, &params, &st),
         }
     });
 
@@ -602,6 +610,13 @@ async fn route(state: &RpcState, req: JsonRpcRequest) -> JsonRpcResponse {
         "rsk_getStorageBytesAt" => rsk::rsk_get_storage_bytes_at(id, params, state),
         "rsk_getStorageNodes" => proof::rsk_get_storage_nodes(id, params, state),
         "rsk_getStateNodes" => proof::rsk_get_state_nodes(id, params, state),
+        // Reached here only when `is_heavy` did not route it to a blocking
+        // worker -- a direct dispatch in a test. The real path is
+        // `dispatch_heavy`.
+        "rsk_estimateGasWithNodes" => {
+            estimate_nodes::rsk_estimate_gas_with_nodes(id, params, state)
+        }
+        "rsk_getTrieValues" => estimate_nodes::rsk_get_trie_values(id, params, state),
         "rsk_nodeStatus" => rsk::rsk_node_status(id, state).await,
         "rsk_getBlockNumberByHash" => rsk::rsk_get_block_number_by_hash(id, params, &state.store),
         "rsk_getRawBlocks" => rsk::rsk_get_raw_blocks(id, params, &state.store),

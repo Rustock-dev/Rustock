@@ -406,6 +406,18 @@ impl TrieNode {
         self.value_length() > 32
     }
 
+    /// The hash under which this node's value is stored *outside* the node,
+    /// or `None` when the value is short enough to sit inside the message.
+    ///
+    /// A caller assembling a witness needs this. A long value is a second
+    /// store entry keyed by this hash, and the node message carries only the
+    /// hash and the length, so publishing the message alone publishes
+    /// nothing of the value. A verifier rehashes the blob and compares,
+    /// which is why the hash is the whole of what has to travel with it.
+    pub fn long_value_hash(&self) -> Option<B256> {
+        self.has_long_value().then(|| self.get_value_hash())
+    }
+
     pub(crate) fn get_value_hash(&self) -> B256 {
         self.value_hash.unwrap_or_else(|| {
             self.value.as_ref().map_or(B256::ZERO, |v| keccak(v))

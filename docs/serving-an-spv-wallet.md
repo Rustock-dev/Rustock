@@ -113,6 +113,8 @@ reading the paragraph above it.
 | `storageHash` | `eth_getProof` | **not by default** — see §3 |
 | contract code | `eth_getProof` with `includeCode`, or `rsk_getStateNodes` | yes, when asked for |
 | raw trie walk, any key | `rsk_getStateNodes(blockHash, [keys])` | yes |
+| a **gas estimate** | `rsk_estimateGasWithNodes(call, blockHash)` | yes — re-execute over the returned nodes |
+| a long value by hash | `rsk_getTrieValues([hashes])` | yes — rehash the blob |
 
 A never-used address is a new wallet's first screen, so the absence case is
 the common one rather than the edge one. It is answered with the **divergence
@@ -226,6 +228,8 @@ against a node you do not control.
 | **`eth_getBlockReceipts`** | ❌ | geth/reth name, no rskj equivalent |
 | **`rsk_getRawBlocks`** | ❌ | rustock's own |
 | **`rsk_getStateNodes`** | ❌ | rustock's own |
+| **`rsk_estimateGasWithNodes`** | ❌ | rustock's own; `eth_estimateGas` is untouched |
+| **`rsk_getTrieValues`** | ❌ | rustock's own |
 | **`rsk_getStorageNodes`** | ❌ | rustock's own |
 | **`rsk_getBlockNumberByHash`** | ❌ | rustock's own |
 | **`rsk_lastAccountChange`** | ❌ | rustock's own; emulates an unactivated RSKIP |
@@ -344,6 +348,8 @@ that terminates TLS and limits rate, or restrict it at the network layer.
 | piece | file |
 | --- | --- |
 | `eth_getProof`, `rsk_getStateNodes`, `rsk_getStorageNodes`, the light path | `crates/rpc/src/proof.rs` |
+| `rsk_estimateGasWithNodes`, `rsk_getTrieValues`, the recording store | `crates/rpc/src/estimate_nodes.rs` |
+| the single-pass estimator the witness proves | `crates/execution/src/gas_estimator.rs` |
 | proof verification (`verify_path`, `verify_node_at`, `Outcome`) | `crates/trie/src/proof.rs` |
 | the divergence walk | `TrieNode::try_nodes_toward`, `crates/trie/src/node.rs` |
 | `rsk_lastAccountChange` and its bisection | `crates/rpc/src/witness_search.rs` |

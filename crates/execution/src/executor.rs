@@ -776,18 +776,41 @@ impl RskExecutor {
         trie_store: Arc<dyn TrieStore>,
         cap: u64,
     ) -> Result<GasEstimate, ExecutionError> {
+        self.estimate_gas_exact_reported(header, tx, sender, state_root, trie_store, cap)
+            .map(|(estimate, _)| estimate)
+    }
+
+    /// [`Self::estimate_gas_exact`], and the telemetry the answer came from.
+    ///
+    /// `rsk_estimateGasWithNodes` publishes the telemetry so a verifying
+    /// client can check *which* of the estimator's rules produced the number
+    /// rather than rediscovering it. That is the only reason this exists as a
+    /// separate entry point: the estimate itself must stay one execution and
+    /// one derivation, so `estimate_gas_exact` delegates here rather than the
+    /// two of them each applying the rules. Two copies of these four branches
+    /// would be two things to keep in step, and the proving method would be
+    /// the one that drifted.
+    pub fn estimate_gas_exact_reported(
+        &self,
+        header: &Header,
+        tx: &rustock_core::Transaction,
+        sender: impl Into<LocalSender>,
+        state_root: &TrieNode,
+        trie_store: Arc<dyn TrieStore>,
+        cap: u64,
+    ) -> Result<(GasEstimate, crate::gas_estimator::EstimateTelemetry), ExecutionError> {
         let (result, telemetry) =
             self.execute_tx_for_estimate(header, tx, sender, state_root, trie_store, true)?;
         if result.reverted {
-            return Ok(GasEstimate::Reverted(result.output));
+            return Ok((GasEstimate::Reverted(result.output), telemetry));
         }
         if tx.to.is_empty() && tx.input.is_empty() {
-            return Ok(GasEstimate::Gas(0));
+            return Ok((GasEstimate::Gas(0), telemetry));
         }
         if !result.success {
-            return Ok(GasEstimate::Gas(result.gas_used.min(cap)));
+            return Ok((GasEstimate::Gas(result.gas_used.min(cap)), telemetry));
         }
-        Ok(GasEstimate::Gas(telemetry.estimate(cap)))
+        Ok((GasEstimate::Gas(telemetry.estimate(cap)), telemetry))
     }
 
     /// The same execution as `execute_tx_inner`, with the gas-estimation

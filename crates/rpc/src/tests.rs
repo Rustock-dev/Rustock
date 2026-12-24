@@ -10392,3 +10392,445 @@ async fn eth_syncing_keeps_rskjs_three_fields_and_adds_beside_them() {
     assert!(r["headTimestamp"].is_string(), "additive field present");
     assert!(r.get("oldestProvableBlock").is_some(), "additive field present");
 }
+
+// ===== rsk_estimateGasWithNodes / rsk_getTrieValues =====
+
+/// A state whose contract's code is over 32 bytes, so the trie stores it
+/// *outside* its node and the witness has a long value in it to argue about.
+///
+/// The code reads slot 0, adds one, writes it back, and stops. Those are the
+/// two reads a witness has to carry beyond the account itself -- the code and
+/// the slot -- and the `SSTORE` makes the estimate something other than the
+/// intrinsic cost. Trailing `STOP`s pad it past 32 bytes: unreachable, still
+/// code, and the only part of the fixture that exists to cross a threshold.
+///
+/// The sixty-four filler accounts are not decoration. With three keys in it
+/// the trie collapses under path compression to a node or two, and a witness
+/// spanning one level would pass every test here while proving nothing.
+fn setup_witness_state() -> (RpcState, tempfile::TempDir, Address, Address, Vec<u8>) {
+    use rustock_trie::{account_key, code_key, storage_key, MemoryTrieStore, TrieKeySlice, TrieNode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(BlockStore::open(tmp.path()).unwrap());
+    let trie_store = Arc::new(MemoryTrieStore::new());
+    let mut root = TrieNode::empty();
+
+    let contract = Address::repeat_byte(0xc0);
+    let sender = Address::repeat_byte(0x5e);
+
+    // PUSH1 0 SLOAD PUSH1 1 ADD PUSH1 0 SSTORE STOP, then padding.
+    let mut code = vec![0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00];
+    code.resize(40, 0x00);
+    assert!(code.len() > 32, "the code has to be a long value");
+
+    let acct = rustock_trie::AccountState::new(U256::ZERO, U256::ZERO);
+    root = root.put(
+        &TrieKeySlice::from_key(&account_key(&contract)),
+        &acct.encode(),
+        &*trie_store,
+    );
+    root = root.put(&TrieKeySlice::from_key(&code_key(&contract)), &code, &*trie_store);
+    root = root.put(
+        &TrieKeySlice::from_key(&storage_key(&contract, &B256::ZERO)),
+        &[7u8],
+        &*trie_store,
+    );
+
+    let funded = rustock_trie::AccountState::new(U256::ZERO, U256::from(1_000_000_000u64));
+    root = root.put(
+        &TrieKeySlice::from_key(&account_key(&sender)),
+        &funded.encode(),
+        &*trie_store,
+    );
+
+    for i in 1u8..=64 {
+        let other = Address::repeat_byte(i);
+        let a = rustock_trie::AccountState::new(U256::from(i), U256::from(i) * U256::from(1000u64));
+        root = root.put(&TrieKeySlice::from_key(&account_key(&other)), &a.encode(), &*trie_store);
+    }
+
+    root.save(&*trie_store, true);
+    let state_root = root.compute_hash(&*trie_store);
+    rustock_trie::TrieStore::put(
+        &*trie_store,
+        state_root.as_slice(),
+        &root.to_message(&*trie_store),
+    );
+
+    let header = Header {
+        state_root,
+        gas_limit: U256::from(6_800_000u64),
+        ..test_header(42)
+    };
+    let hash = header.hash();
+    store.put_header(&header).unwrap();
+    store.put_canonical_hash(42, hash).unwrap();
+    store.set_head(hash).unwrap();
+    store.put_total_difficulty(hash, U256::from(42_000)).unwrap();
+
+    let (mut state, discard) = setup_state();
+    state.store = store;
+    state.trie_store = Some(trie_store);
+    state.hardfork_cfg = Some(rustock_execution::RskHardforkConfig::mainnet());
+    std::mem::forget(discard);
+    (state, tmp, contract, sender, code)
+}
+
+/// `rsk_estimateGasWithNodes(call, blockHash[, options])`'s answer.
+async fn estimate_with_nodes(state: &RpcState, call: Value, options: Value) -> JsonRpcResponse {
+    let head = state.store.head().unwrap().unwrap();
+    let params = match options {
+        Value::Null => json!([call, format!("{head:#x}")]),
+        options => json!([call, format!("{head:#x}"), options]),
+    };
+    dispatch_for_test(state, make_request("rsk_estimateGasWithNodes", params)).await
+}
+
+/// Load a response's `nodes` and `values` into a store of their own, keyed by
+/// the keccak of each blob -- which is what a verifying client builds, and
+/// the only index it is allowed to build, since the hash is the whole of what
+/// ties a blob to the root it came from.
+fn witness_store(response: &Value) -> Arc<rustock_trie::MemoryTrieStore> {
+    use alloy_primitives::keccak256;
+    let store = Arc::new(rustock_trie::MemoryTrieStore::new());
+    for field in ["nodes", "values"] {
+        for blob in response[field].as_array().unwrap() {
+            let bytes = hex::decode(blob.as_str().unwrap().trim_start_matches("0x")).unwrap();
+            rustock_trie::TrieStore::put(&*store, keccak256(&bytes).as_slice(), &bytes);
+        }
+    }
+    store
+}
+
+/// Re-run the estimate against nothing but `store`, beginning at `root` --
+/// the client's half of the method, performed exactly as a client must.
+fn reestimate(
+    state: &RpcState,
+    store: Arc<dyn rustock_trie::TrieStore>,
+    state_root: B256,
+    call: &crate::dto::CallRequest,
+) -> Option<u64> {
+    let message = store.get(state_root.as_slice())?;
+    let root = rustock_trie::TrieNode::from_message(&message, &*store);
+    let header = state
+        .store
+        .header(state.store.head().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    let mut tx = crate::call::build_call_tx(call, &root, state);
+    tx.gas_limit = U256::from(crate::call::GAS_ESTIMATION_CAP);
+    let executor = rustock_execution::RskExecutor::new(
+        rustock_execution::RskHardforkConfig::mainnet(),
+        state.store.clone(),
+    );
+    match executor.estimate_gas_exact(
+        &header,
+        &tx,
+        call.from,
+        &root,
+        store,
+        crate::call::GAS_ESTIMATION_CAP,
+    ) {
+        Ok(rustock_execution::GasEstimate::Gas(gas)) => Some(gas),
+        _ => None,
+    }
+}
+
+fn call_request(from: Address, to: Address) -> crate::dto::CallRequest {
+    crate::dto::CallRequest {
+        from: Some(from),
+        to: Some(to),
+        gas: None,
+        gas_price: None,
+        value: None,
+        data: None,
+    }
+}
+
+/// **The whole claim of the method**: the returned nodes, and nothing else,
+/// reproduce the returned estimate from the header's own state root.
+///
+/// So the assertion is not that the node set looks plausible -- it is that a
+/// client with no state at all, holding only a validated header, re-executes
+/// over the witness and arrives at the same number. Anything less would pass
+/// for a response that merely included the right-looking nodes.
+#[tokio::test]
+async fn the_witness_alone_reproduces_the_estimate() {
+    let (state, _tmp, contract, sender, _) = setup_witness_state();
+    let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
+    let r = estimate_with_nodes(&state, call.clone(), Value::Null).await;
+    let r = r.result.unwrap_or_else(|| panic!("{:?}", r.error));
+
+    // Identical to what the unproved method answers for the same call: the
+    // proof must not cost accuracy, and a divergence here would mean the two
+    // estimators had drifted apart.
+    let plain = dispatch_for_test(
+        &state,
+        make_request("eth_estimateGas", json!([call, "latest"])),
+    )
+    .await;
+    assert_eq!(plain.result.unwrap(), r["gasEstimate"]);
+
+    // The root comes from the header, never from the response.
+    let header = state
+        .store
+        .header(state.store.head().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(r["stateRoot"], json!(format!("{:#x}", header.state_root)));
+
+    let store = witness_store(&r);
+    let again = reestimate(
+        &state,
+        store,
+        header.state_root,
+        &call_request(sender, contract),
+    );
+    let expected = u64::from_str_radix(
+        r["gasEstimate"].as_str().unwrap().trim_start_matches("0x"),
+        16,
+    )
+    .unwrap();
+    assert_eq!(again, Some(expected), "the witness reproduces the estimate");
+}
+
+/// Remove one node and the client must not arrive at the same number. The
+/// failure this guards is the quiet one: a walk over an incomplete trie
+/// returns a *wrong answer* rather than no answer, so a verifier that treated
+/// a missing node as an absent key would accept a witness that proves
+/// nothing.
+#[tokio::test]
+async fn a_truncated_witness_does_not_reproduce_the_estimate() {
+    use alloy_primitives::keccak256;
+
+    let (state, _tmp, contract, sender, code) = setup_witness_state();
+    let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
+    let r = estimate_with_nodes(&state, call, Value::Null).await.result.unwrap();
+    let header = state
+        .store
+        .header(state.store.head().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    let full = reestimate(
+        &state,
+        witness_store(&r),
+        header.state_root,
+        &call_request(sender, contract),
+    );
+    assert!(full.is_some());
+
+    let store = witness_store(&r);
+    assert!(
+        store.remove(keccak256(&code).as_slice()),
+        "the code is in the witness to begin with"
+    );
+    let truncated = reestimate(
+        &state,
+        store,
+        header.state_root,
+        &call_request(sender, contract),
+    );
+    assert_ne!(truncated, full, "a missing long value must change the answer");
+}
+
+/// The long value is the contract's code, and it is the only one: an account
+/// record is a short RLP and a storage slot is stored stripped, so neither
+/// can cross 32 bytes.
+#[tokio::test]
+async fn the_long_values_are_the_code_and_only_the_code() {
+    use alloy_primitives::keccak256;
+
+    let (state, _tmp, contract, sender, code) = setup_witness_state();
+    let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
+    let r = estimate_with_nodes(&state, call, Value::Null).await.result.unwrap();
+
+    assert_eq!(
+        r["valueHashes"],
+        json!([format!("{:#x}", keccak256(&code))]),
+        "one long value, and it is the code"
+    );
+    assert_eq!(
+        r["values"],
+        json!([format!("0x{}", hex::encode(&code))]),
+        "and its bytes travel by default"
+    );
+}
+
+/// `includeLongValues: false` and `knownValueHashes` both drop the blob and
+/// **nothing else**. An answer that moved with what the client claimed to
+/// have cached would be an answer the client cannot check.
+#[tokio::test]
+async fn omitting_long_values_changes_only_the_values() {
+    use alloy_primitives::keccak256;
+
+    let (state, _tmp, contract, sender, code) = setup_witness_state();
+    let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
+    let full = estimate_with_nodes(&state, call.clone(), Value::Null)
+        .await
+        .result
+        .unwrap();
+
+    let code_hash = format!("{:#x}", keccak256(&code));
+    for options in [
+        json!({"includeLongValues": false}),
+        json!({"knownValueHashes": [code_hash]}),
+        // Listing a hash the call never touches changes nothing.
+        json!({"knownValueHashes": [code_hash, format!("{:#x}", B256::repeat_byte(3))]}),
+    ] {
+        let r = estimate_with_nodes(&state, call.clone(), options.clone())
+            .await
+            .result
+            .unwrap_or_else(|| panic!("{options}"));
+        for field in ["gasEstimate", "derivation", "stateRoot", "nodes", "valueHashes"] {
+            assert_eq!(r[field], full[field], "{field} under {options}");
+        }
+        assert_eq!(r["values"], json!([]), "no blob under {options}");
+    }
+
+    // A hash the client does not have is still sent.
+    let r = estimate_with_nodes(
+        &state,
+        call,
+        json!({"knownValueHashes": [format!("{:#x}", B256::repeat_byte(3))]}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(r["values"], full["values"]);
+}
+
+/// And what was omitted is fetchable by hash, with no block to anchor it:
+/// a trie value is the same bytes at every block, which is what makes it
+/// cacheable at all.
+#[tokio::test]
+async fn trie_values_are_fetched_by_hash_and_absence_is_null() {
+    use alloy_primitives::keccak256;
+
+    let (state, _tmp, _, _, code) = setup_witness_state();
+    let hash = format!("{:#x}", keccak256(&code));
+    let unknown = format!("{:#x}", B256::repeat_byte(0xfe));
+
+    let r = dispatch_for_test(
+        &state,
+        make_request("rsk_getTrieValues", json!([[hash, unknown]])),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        r,
+        json!([format!("0x{}", hex::encode(&code)), Value::Null]),
+        "positional, and an unheld hash is null rather than an error"
+    );
+
+    // Bounded like rsk_getStateNodes, and the bound is a refusal.
+    let many: Vec<String> = (0..65).map(|i| format!("{:#x}", B256::with_last_byte(i))).collect();
+    assert_eq!(
+        refused(
+            dispatch_for_test(&state, make_request("rsk_getTrieValues", json!([many]))).await
+        ),
+        Some(INVALID_PARAMS)
+    );
+    for params in [json!([["0x12"]]), json!([[12]]), json!(["0x12"]), json!([])] {
+        assert_eq!(
+            refused(dispatch_for_test(&state, make_request("rsk_getTrieValues", params.clone())).await),
+            Some(INVALID_PARAMS),
+            "{params}"
+        );
+    }
+}
+
+/// `derivation` says which rule produced the number. A plain transfer never
+/// enters the interpreter, so there is no peak and the whole answer is the
+/// intrinsic cost -- the one case where publishing the derivation tells a
+/// verifier something it would otherwise have to infer from a zero.
+#[tokio::test]
+async fn the_derivation_reports_the_rule_that_answered() {
+    let (state, _tmp, _, sender, _) = setup_witness_state();
+    let call = json!({
+        "from": format!("{sender:#x}"),
+        "to": format!("{:#x}", Address::repeat_byte(0x77)),
+        "value": "0x1",
+    });
+    let r = estimate_with_nodes(&state, call, Value::Null).await;
+    let r = r.result.unwrap_or_else(|| panic!("{:?}", r.error));
+
+    assert_eq!(r["gasEstimate"], json!("0x5208"), "21,000");
+    assert_eq!(r["derivation"]["peak"], json!("0x0"), "no program ran");
+    assert_eq!(r["derivation"]["gasUsedPlusRefund"], json!("0x5208"));
+    assert_eq!(r["derivation"]["usedFallback"], json!(false));
+    assert_eq!(
+        r["derivation"]["callWithValue"],
+        json!(false),
+        "the transaction's own value is not a CALL's"
+    );
+}
+
+/// A call to the Bridge is refused before it executes. The Bridge serves
+/// Bitcoin headers from an in-memory cache, so a hit reads state the witness
+/// cannot carry -- and worse, two nodes with differently warmed caches would
+/// answer the same call with different witnesses.
+#[tokio::test]
+async fn a_call_to_the_bridge_is_refused() {
+    let (state, _tmp, _, sender, _) = setup_witness_state();
+    let bridge = rustock_execution::precompiles::BRIDGE_ADDR;
+    let r = estimate_with_nodes(
+        &state,
+        json!({"from": format!("{sender:#x}"), "to": format!("{bridge:#x}")}),
+        Value::Null,
+    )
+    .await;
+    let error = r.error.expect("the Bridge is refused");
+    assert_eq!(error.code, INVALID_PARAMS);
+    assert!(error.message.contains("Bridge"), "{}", error.message);
+
+    // eth_estimateGas is untouched: it answers the same call as it always did.
+    assert!(
+        dispatch_for_test(
+            &state,
+            make_request(
+                "eth_estimateGas",
+                json!([{"from": format!("{sender:#x}"), "to": format!("{bridge:#x}")}, "latest"]),
+            ),
+        )
+        .await
+        .error
+        .is_none(),
+        "the compatible method still answers"
+    );
+}
+
+/// Null where the block, or the state at its state root, is not held -- and
+/// an **error**, not an estimate, where the state is there but incomplete.
+/// An estimate computed over a hole is a confident wrong number.
+#[tokio::test]
+async fn an_unheld_block_is_null_and_an_incomplete_state_is_an_error() {
+    let (mut state, _tmp, contract, sender, _) = setup_witness_state();
+    let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
+
+    let absent = dispatch_for_test(
+        &state,
+        make_request(
+            "rsk_estimateGasWithNodes",
+            json!([call, format!("{:#x}", B256::repeat_byte(7))]),
+        ),
+    )
+    .await;
+    assert_eq!(absent.result, Some(Value::Null));
+
+    let whole = state.trie_store.clone().unwrap();
+    let header = state
+        .store
+        .header(state.store.head().unwrap().unwrap())
+        .unwrap()
+        .unwrap();
+    let partial = Arc::new(rustock_trie::MemoryTrieStore::new());
+    let root = whole.get(header.state_root.as_slice()).unwrap();
+    rustock_trie::TrieStore::put(&*partial, header.state_root.as_slice(), &root);
+    state.trie_store = Some(partial);
+
+    let r = estimate_with_nodes(&state, call, Value::Null).await;
+    let error = r.error.expect("an incomplete state cannot prove an estimate");
+    assert_eq!(error.code, INTERNAL_ERROR);
+    assert!(error.message.contains("incomplete"), "{}", error.message);
+}
