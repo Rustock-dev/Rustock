@@ -10393,7 +10393,7 @@ async fn eth_syncing_keeps_rskjs_three_fields_and_adds_beside_them() {
     assert!(r.get("oldestProvableBlock").is_some(), "additive field present");
 }
 
-// ===== rsk_estimateGasWithNodes / rsk_getTrieValues =====
+// ===== rsk_callWithProof / rsk_getTrieValues =====
 
 /// A state whose contract's code is over 32 bytes, so the trie stores it
 /// *outside* its node and the witness has a long value in it to argue about.
@@ -10476,14 +10476,14 @@ fn setup_witness_state() -> (RpcState, tempfile::TempDir, Address, Address, Vec<
     (state, tmp, contract, sender, code)
 }
 
-/// `rsk_estimateGasWithNodes(call, blockHash[, options])`'s answer.
-async fn estimate_with_nodes(state: &RpcState, call: Value, options: Value) -> JsonRpcResponse {
+/// `rsk_callWithProof(call, blockHash[, options])`'s answer.
+async fn call_with_proof(state: &RpcState, call: Value, options: Value) -> JsonRpcResponse {
     let head = state.store.head().unwrap().unwrap();
     let params = match options {
         Value::Null => json!([call, format!("{head:#x}")]),
         options => json!([call, format!("{head:#x}"), options]),
     };
-    dispatch_for_test(state, make_request("rsk_estimateGasWithNodes", params)).await
+    dispatch_for_test(state, make_request("rsk_callWithProof", params)).await
 }
 
 /// Load a response's `nodes` and `values` into a store of their own, keyed by
@@ -10558,7 +10558,7 @@ fn call_request(from: Address, to: Address) -> crate::dto::CallRequest {
 async fn the_witness_alone_reproduces_the_estimate() {
     let (state, _tmp, contract, sender, _) = setup_witness_state();
     let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
-    let r = estimate_with_nodes(&state, call.clone(), Value::Null).await;
+    let r = call_with_proof(&state, call.clone(), Value::Null).await;
     let r = r.result.unwrap_or_else(|| panic!("{:?}", r.error));
 
     // Identical to what the unproved method answers for the same call: the
@@ -10605,7 +10605,7 @@ async fn a_truncated_witness_does_not_reproduce_the_estimate() {
 
     let (state, _tmp, contract, sender, code) = setup_witness_state();
     let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
-    let r = estimate_with_nodes(&state, call, Value::Null).await.result.unwrap();
+    let r = call_with_proof(&state, call, Value::Null).await.result.unwrap();
     let header = state
         .store
         .header(state.store.head().unwrap().unwrap())
@@ -10642,7 +10642,7 @@ async fn the_long_values_are_the_code_and_only_the_code() {
 
     let (state, _tmp, contract, sender, code) = setup_witness_state();
     let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
-    let r = estimate_with_nodes(&state, call, Value::Null).await.result.unwrap();
+    let r = call_with_proof(&state, call, Value::Null).await.result.unwrap();
 
     assert_eq!(
         r["valueHashes"],
@@ -10665,7 +10665,7 @@ async fn omitting_long_values_changes_only_the_values() {
 
     let (state, _tmp, contract, sender, code) = setup_witness_state();
     let call = json!({"from": format!("{sender:#x}"), "to": format!("{contract:#x}")});
-    let full = estimate_with_nodes(&state, call.clone(), Value::Null)
+    let full = call_with_proof(&state, call.clone(), Value::Null)
         .await
         .result
         .unwrap();
@@ -10677,7 +10677,7 @@ async fn omitting_long_values_changes_only_the_values() {
         // Listing a hash the call never touches changes nothing.
         json!({"knownValueHashes": [code_hash, format!("{:#x}", B256::repeat_byte(3))]}),
     ] {
-        let r = estimate_with_nodes(&state, call.clone(), options.clone())
+        let r = call_with_proof(&state, call.clone(), options.clone())
             .await
             .result
             .unwrap_or_else(|| panic!("{options}"));
@@ -10688,7 +10688,7 @@ async fn omitting_long_values_changes_only_the_values() {
     }
 
     // A hash the client does not have is still sent.
-    let r = estimate_with_nodes(
+    let r = call_with_proof(
         &state,
         call,
         json!({"knownValueHashes": [format!("{:#x}", B256::repeat_byte(3))]}),
@@ -10752,7 +10752,7 @@ async fn the_derivation_reports_the_rule_that_answered() {
         "to": format!("{:#x}", Address::repeat_byte(0x77)),
         "value": "0x1",
     });
-    let r = estimate_with_nodes(&state, call, Value::Null).await;
+    let r = call_with_proof(&state, call, Value::Null).await;
     let r = r.result.unwrap_or_else(|| panic!("{:?}", r.error));
 
     assert_eq!(r["gasEstimate"], json!("0x5208"), "21,000");
@@ -10774,7 +10774,7 @@ async fn the_derivation_reports_the_rule_that_answered() {
 async fn a_call_to_the_bridge_is_refused() {
     let (state, _tmp, _, sender, _) = setup_witness_state();
     let bridge = rustock_execution::precompiles::BRIDGE_ADDR;
-    let r = estimate_with_nodes(
+    let r = call_with_proof(
         &state,
         json!({"from": format!("{sender:#x}"), "to": format!("{bridge:#x}")}),
         Value::Null,
@@ -10811,7 +10811,7 @@ async fn an_unheld_block_is_null_and_an_incomplete_state_is_an_error() {
     let absent = dispatch_for_test(
         &state,
         make_request(
-            "rsk_estimateGasWithNodes",
+            "rsk_callWithProof",
             json!([call, format!("{:#x}", B256::repeat_byte(7))]),
         ),
     )
@@ -10829,8 +10829,97 @@ async fn an_unheld_block_is_null_and_an_incomplete_state_is_an_error() {
     rustock_trie::TrieStore::put(&*partial, header.state_root.as_slice(), &root);
     state.trie_store = Some(partial);
 
-    let r = estimate_with_nodes(&state, call, Value::Null).await;
+    let r = call_with_proof(&state, call, Value::Null).await;
     let error = r.error.expect("an incomplete state cannot prove an estimate");
     assert_eq!(error.code, INTERNAL_ERROR);
     assert!(error.message.contains("incomplete"), "{}", error.message);
+}
+
+/// `includeOutput` adds what the program returned, and **nothing else**.
+/// Like the long-value controls, it governs what travels, never what runs:
+/// a response that moved with what the caller asked to be sent would be a
+/// response the caller cannot check against its own re-execution.
+#[tokio::test]
+async fn include_output_adds_the_return_data_and_moves_nothing_else() {
+    let (state, _tmp, _, sender, _) = setup_witness_state();
+    // The reader returns two words: GASPRICE and the GAS it saw. It is in a
+    // fixture of its own, so build the call against that state instead.
+    let (reader_state, _tmp2, reader, _) = setup_defaults_state(1 << 8);
+    let head = reader_state.store.head().unwrap().unwrap();
+    let call = json!({"to": format!("{reader:#x}")});
+
+    let bare = dispatch_for_test(
+        &reader_state,
+        make_request("rsk_callWithProof", json!([call, format!("{head:#x}")])),
+    )
+    .await;
+    let bare = bare.result.unwrap_or_else(|| panic!("{:?}", bare.error));
+    assert!(bare.get("output").is_none(), "off unless asked for");
+    assert!(bare.get("success").is_none());
+
+    let with = dispatch_for_test(
+        &reader_state,
+        make_request(
+            "rsk_callWithProof",
+            json!([call, format!("{head:#x}"), {"includeOutput": true}]),
+        ),
+    )
+    .await;
+    let with = with.result.unwrap_or_else(|| panic!("{:?}", with.error));
+
+    let output = with["output"].as_str().unwrap();
+    let bytes = hex::decode(output.trim_start_matches("0x")).unwrap();
+    assert_eq!(bytes.len(), 64, "two words");
+    assert_eq!(with["success"], json!(true));
+    // The same bytes eth_call answers *at the same gas limit*. The caveat is
+    // the point: this method runs at rpc.gasEstimationCap's 6,800,000,
+    // because its first job is the estimate and rskj's estimator runs there.
+    // `eth_call` defaults to rpc.callGasCap's 10,000,000. A program that
+    // reads GAS -- this one returns it -- therefore sees a different number
+    // under each, and a caller comparing the two must equalise the limit.
+    let at_the_same_cap = dispatch_for_test(
+        &reader_state,
+        make_request("eth_call", json!([{"to": format!("{reader:#x}"), "gas": "0x67c280"}, "latest"])),
+    )
+    .await;
+    assert_eq!(at_the_same_cap.result.unwrap(), json!(output), "6,800,000");
+
+    let at_the_call_cap = dispatch_for_test(
+        &reader_state,
+        make_request("eth_call", json!([call, "latest"])),
+    )
+    .await;
+    assert_ne!(
+        at_the_call_cap.result.unwrap(),
+        json!(output),
+        "and the defaults really do differ, so the caveat is not theoretical"
+    );
+
+    for field in ["gasEstimate", "derivation", "stateRoot", "nodes", "valueHashes", "values"] {
+        assert_eq!(with[field], bare[field], "{field} must not move");
+    }
+
+    // And a transfer, which returns nothing, says so rather than omitting it.
+    let r = call_with_proof(
+        &state,
+        json!({"from": format!("{sender:#x}"), "to": format!("{:#x}", Address::repeat_byte(0x77))}),
+        json!({"includeOutput": true}),
+    )
+    .await;
+    let r = r.result.unwrap_or_else(|| panic!("{:?}", r.error));
+    assert_eq!(r["output"], json!("0x"));
+    assert_eq!(r["success"], json!(true));
+
+    // Not a boolean is a refusal, like every other option.
+    assert_eq!(
+        refused(
+            call_with_proof(
+                &state,
+                json!({"to": format!("{:#x}", Address::repeat_byte(0x77))}),
+                json!({"includeOutput": "yes"}),
+            )
+            .await
+        ),
+        Some(INVALID_PARAMS)
+    );
 }

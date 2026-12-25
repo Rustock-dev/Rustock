@@ -34,7 +34,8 @@ pub use database::RskDatabase;
 pub use bridge::btc_block_cache::{BtcBlockCache, CacheStatsSnapshot};
 pub use raw_storage::{RawStorage, RskChainExt};
 pub use executor::{
-    BlockExecutionResult, ExecutionError, GasEstimate, LocalSender, RskExecutor, TxExecutionResult,
+    BlockExecutionResult, ExecutionError, GasEstimate, LocalSender, ReportedEstimate, RskExecutor,
+    TxExecutionResult,
 };
 pub use hardfork::{RskHardforkConfig, RskNetworkUpgrade, RSK_MAINNET_CHAIN_ID};
 pub use precompiles::{

@@ -14,7 +14,7 @@ config file.
 | [`rsk_getStorageNodes`](#rsk_getstoragenodes) | what is in this contract's slots? | no |
 | [`rsk_getStateNodes`](#rsk_getstatenodes) | what is under these raw trie keys? | no |
 | [`rsk_getTrieValues`](#rsk_gettrievalues) | what are the bytes behind this hash? | no |
-| [`rsk_estimateGasWithNodes`](#rsk_estimategaswithnodes) | what will this call cost? | no |
+| [`rsk_callWithProof`](#rsk_callwithproof) | what does this call return, and what will it cost? | no |
 
 rskj implements none of them. They are additive — no rskj method changes
 behaviour or shape — so a client written against rskj keeps working, and one
@@ -22,7 +22,7 @@ written against these degrades to method-not-found, which reads as "answers
 are unproved here".
 
 Each is implemented at `crates/rpc/src/proof.rs` (the first two) and
-`crates/rpc/src/estimate_nodes.rs` (the last two).
+`crates/rpc/src/call_proof.rs` (the last two).
 
 ---
 
@@ -186,13 +186,13 @@ the same way either way.
 
 ---
 
-## `rsk_estimateGasWithNodes`
+## `rsk_callWithProof`
 
 ```
-rsk_estimateGasWithNodes(callObject, blockHash [, options])
+rsk_callWithProof(callObject, blockHash [, options])
 ```
 
-The gas estimate, and every unitrie node the estimating execution read.
+A local call, what it costs, and every unitrie node the execution read.
 
 ```json
 {
@@ -206,13 +206,27 @@ The gas estimate, and every unitrie node the estimating execution read.
   "stateRoot": "0x…",
   "nodes": ["0x…", "…"],
   "valueHashes": ["0x…"],
-  "values": ["0x…"]
+  "values": ["0x…"],
+
+  "output": "0x…",          // only with includeOutput
+  "success": true           // only with includeOutput
 }
 ```
 
 `stateRoot` is repeated for convenience and is **not evidence**. A client
 that reads the root out of the response rather than out of its own header has
 verified nothing.
+
+### Why it is not named after gas
+
+It was `rsk_estimateGasWithNodes` while the estimate was all it answered. One
+execution establishes more than that, and all of it is already paid for: the
+gas, the derivation the estimator used, the program's output, and the witness
+that proves any of them. Naming the method after one of its outputs would
+mean a second, near-identical method the first time a caller wanted another —
+with its own witness, its own execution, and the two free to disagree. So it
+is named for what it does: it performs a call and proves it. The gas estimate
+is the first service, not the definition.
 
 ### Verifying one
 
@@ -282,6 +296,13 @@ Since code never changes, `options` lets a client stop paying for it twice:
 | --- | --- | --- |
 | `includeLongValues` | `true` | send the blobs |
 | `knownValueHashes` | `[]` | omit these; at most 64 |
+| `includeOutput` | `false` | add `output` and `success` — see [The output](#the-output) |
+
+Every field in `options` governs **what travels, never what runs.** None of
+them can move `gasEstimate`, `derivation`, `nodes` or `valueHashes` by a
+byte, and the tests pin that. An answer that varied with what the client
+asked to be sent would be an answer the client cannot check against its own
+re-execution.
 
 - **`knownValueHashes`** — the client lists what it has cached. One round
   trip, and in the steady state no blob bytes at all: the RIF transfer drops
@@ -297,14 +318,32 @@ neither changes the estimate: `gasEstimate`, `derivation`, `nodes` and
 differs. An answer that moved with what the client claimed to have cached
 would be an answer the client cannot check.
 
-### What it does not return
+### The output
 
-**No call output.** The response carries the estimate and its witness, not
-the value the call returned — matching `eth_estimateGas`, which returns only
-a number. A client that wants both runs `eth_call` as well, or re-executes
-the witness locally, which produces the output as a side effect of verifying.
-A reverting call is the exception: it is answered as `eth_estimateGas`
-answers one, with the `-32015` execution error carrying the revert data.
+`includeOutput: true` adds two fields: `output`, what the program returned,
+and `success`, whether it ended well.
+
+Off unless asked for. The output is free to *produce* — the execution made it
+either way — but not free to transmit, and a verifying client recomputes it
+from the witness as a side effect of checking the gas. A wallet that wants
+the bytes without a second round trip through `eth_call` asks for them.
+
+> ⚠️ **It runs at a different gas limit than `eth_call`.** This method runs
+> at `rpc.gasEstimationCap`'s **6,800,000**, because its first job is the
+> estimate and that is where rskj's estimator runs. `eth_call` defaults to
+> `rpc.callGasCap`'s **10,000,000**. A program that reads `GAS` sees a
+> different number under each, and its output differs accordingly. Equalise
+> the limit before comparing the two.
+
+`success` travels with the output because the estimate alone does not say
+whether the program ended well: one that fails *without* reverting is still
+estimated — at everything it was given — and its output is whatever it had
+produced by then.
+
+A REVERT never reaches this path. It is answered as `eth_call` and
+`eth_estimateGas` answer one, with the `-32015` execution error carrying the
+revert data, because a caller reading a result object rather than an error
+would otherwise take a gas figure for a transaction that cannot be sent.
 
 ### Calls to the Bridge are refused
 
@@ -341,7 +380,7 @@ checking first gives both the same answer.
 | piece | file |
 | --- | --- |
 | `rsk_getStateNodes`, `rsk_getStorageNodes`, `eth_getProof` | `crates/rpc/src/proof.rs` |
-| `rsk_estimateGasWithNodes`, `rsk_getTrieValues`, the recording store | `crates/rpc/src/estimate_nodes.rs` |
+| `rsk_callWithProof`, `rsk_getTrieValues`, the recording store | `crates/rpc/src/call_proof.rs` |
 | verification (`verify_path`, `verify_node_at`, `Outcome`) | `crates/trie/src/proof.rs` |
 | the divergence walk | `TrieNode::try_nodes_toward`, `crates/trie/src/node.rs` |
 | the single-pass estimator | `crates/execution/src/gas_estimator.rs` |

@@ -1,6 +1,6 @@
 //! How big is the witness for a provable gas estimate?
 //!
-//! `rsk_estimateGasWithNodes` (RSKIP draft) answers an estimate together with
+//! `rsk_callWithProof` (RSKIP draft) answers an estimate together with
 //! every unitrie node the estimating execution read, so a header-only client
 //! can re-execute and check it. The design question that has to be settled
 //! from the chain rather than argued is **how big that node set is**: a few
