@@ -34,11 +34,23 @@ pub const UNCLE_GENERATION_LIMIT: u64 = 7;
 /// or the 32-byte extra-data cap, so an uncle may carry either and still be
 /// one.
 pub fn rsk_header_rules(config: Arc<ChainConfig>) -> Vec<Box<dyn HeaderValidator>> {
+    rsk_header_rules_with_clock(config, crate::validation::Clock::System)
+}
+
+/// [`rsk_header_rules`] against a clock the caller supplies, for a target
+/// where `SystemTime::now()` panics (#459).
+pub fn rsk_header_rules_with_clock(
+    config: Arc<ChainConfig>,
+    clock: crate::validation::Clock,
+) -> Vec<Box<dyn HeaderValidator>> {
     vec![
         Box::new(MergedMiningRule {
             config: config.clone(),
         }),
-        Box::new(TimestampRule::new(config.max_future_block_time)),
+        Box::new(TimestampRule::with_clock(
+            config.max_future_block_time,
+            clock,
+        )),
         Box::new(BitcoinTimestampRule { config }),
         Box::new(GasUsedRule),
     ]
@@ -47,10 +59,22 @@ pub fn rsk_header_rules(config: Arc<ChainConfig>) -> Vec<Box<dyn HeaderValidator
 /// The rules rskj puts each uncle through against its own parent, in its
 /// `BlockHeaderParentCompositeRule`'s order.
 pub fn rsk_parent_rules(config: Arc<ChainConfig>) -> Vec<Box<dyn ParentHeaderValidator>> {
+    rsk_parent_rules_with_clock(config, crate::validation::Clock::System)
+}
+
+/// [`rsk_parent_rules`] against a clock the caller supplies, for a target
+/// where `SystemTime::now()` panics (#459).
+pub fn rsk_parent_rules_with_clock(
+    config: Arc<ChainConfig>,
+    clock: crate::validation::Clock,
+) -> Vec<Box<dyn ParentHeaderValidator>> {
     vec![
         Box::new(PrevMinGasPriceRule),
         Box::new(BlockNumberRule),
-        Box::new(TimestampRule::new(config.max_future_block_time)),
+        Box::new(TimestampRule::with_clock(
+            config.max_future_block_time,
+            clock,
+        )),
         Box::new(DifficultyRule {
             config: config.clone(),
         }),

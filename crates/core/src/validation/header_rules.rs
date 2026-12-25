@@ -97,18 +97,76 @@ impl ParentHeaderValidator for ParentHashRule {
 /// ([`HeaderVerifier::verify_for_relay`](super::HeaderVerifier::verify_for_relay)).
 pub struct TimestampRule {
     max_future_offset: u64,
+    clock: Clock,
+}
+
+/// Where a rule that needs the wall clock gets it.
+///
+/// It is a choice rather than a constant because not every target has a
+/// clock. `SystemTime::now()` **panics** on `wasm32-unknown-unknown` --
+/// "time not implemented on this platform" -- so a browser light client
+/// running these rules got a panic instead of an answer (#459). It has a
+/// clock, in `Date.now()`; it just cannot be reached from `std`.
+///
+/// The node keeps [`Clock::System`] and is unchanged.
+#[derive(Clone)]
+pub enum Clock {
+    /// `SystemTime::now()`, as the node has always read it.
+    System,
+    /// Seconds since the Unix epoch, from the caller. The caller owns the
+    /// question of how trustworthy its own clock is, which on a light client
+    /// is a real question: a wallet whose clock is far ahead would reject
+    /// honest headers.
+    Supplied(std::sync::Arc<dyn Fn() -> u64 + Send + Sync>),
+}
+
+impl Clock {
+    /// Seconds since the Unix epoch.
+    pub fn now(&self) -> Result<u64, ValidationError> {
+        match self {
+            Clock::System => Ok(SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| ValidationError::SystemTimeError)?
+                .as_secs()),
+            Clock::Supplied(read) => Ok(read()),
+        }
+    }
+
+    /// A clock that always reads `now`. For a test, and for a verifier that
+    /// checks headers against a fixed moment rather than the present.
+    pub fn fixed(now: u64) -> Self {
+        Clock::Supplied(std::sync::Arc::new(move || now))
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Clock::System => f.write_str("Clock::System"),
+            Clock::Supplied(_) => f.write_str("Clock::Supplied(..)"),
+        }
+    }
 }
 
 impl TimestampRule {
+    /// The rule against the system clock, as the node runs it.
     pub fn new(max_future_offset: u64) -> Self {
-        Self { max_future_offset }
+        Self {
+            max_future_offset,
+            clock: Clock::System,
+        }
     }
 
-    fn now() -> Result<u64, ValidationError> {
-        Ok(SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ValidationError::SystemTimeError)?
-            .as_secs())
+    /// The rule against a clock the caller supplies.
+    pub fn with_clock(max_future_offset: u64, clock: Clock) -> Self {
+        Self {
+            max_future_offset,
+            clock,
+        }
+    }
+
+    fn now(&self) -> Result<u64, ValidationError> {
+        self.clock.now()
     }
 
     /// `validate` against a given clock, for tests.
@@ -148,13 +206,23 @@ impl TimestampRule {
 
 impl HeaderValidator for TimestampRule {
     fn validate(&self, header: &Header) -> Result<(), ValidationError> {
-        self.validate_at(Self::now()?, header)
+        // The clock is read only where the answer depends on it. A zero
+        // offset turns the rule off -- regtest's setting -- and reading the
+        // clock first made that configuration panic on a target without one
+        // (#459), for a value it was about to discard.
+        if self.max_future_offset == 0 {
+            return Ok(());
+        }
+        self.validate_at(self.now()?, header)
     }
 }
 
 impl ParentHeaderValidator for TimestampRule {
     fn validate_with_parent(&self, header: &Header, parent: &Header) -> Result<(), ValidationError> {
-        self.validate_with_parent_at(Self::now()?, header, parent)
+        if self.max_future_offset == 0 {
+            return Ok(());
+        }
+        self.validate_with_parent_at(self.now()?, header, parent)
     }
 }
 

@@ -249,6 +249,27 @@ impl HeaderVerifier {
     /// difficulty's bytes as the genesis file writes them, which the node
     /// writes again when it opens one.
     pub fn default_rsk(config: std::sync::Arc<crate::config::ChainConfig>) -> Self {
+        Self::default_rsk_with_clock(config, Clock::System)
+    }
+
+    /// [`Self::default_rsk`] against a clock the caller supplies, for a
+    /// target where `SystemTime::now()` panics.
+    ///
+    /// `wasm32-unknown-unknown` is such a target, so a browser light client
+    /// running `default_rsk` got "time not implemented on this platform"
+    /// instead of an answer (#459) -- on mainnet and testnet, where the rule
+    /// is on and genuinely needs the time. The caller has a clock there, in
+    /// `Date.now()`; it simply cannot be reached from `std`.
+    ///
+    /// Every `TimestampRule` this builds takes the clock, the uncle and
+    /// relay rules included, which is the point: rebuilding this list by
+    /// hand to swap one rule means keeping the copy in step with this
+    /// function forever, and a rule that drifts out of it is a rule the
+    /// light client is not applying.
+    pub fn default_rsk_with_clock(
+        config: std::sync::Arc<crate::config::ChainConfig>,
+        clock: Clock,
+    ) -> Self {
         let mut verifier = Self::new()
             .with_static_rule(GasUsedRule)
             .with_static_rule(GasLimitRule {
@@ -259,7 +280,10 @@ impl HeaderVerifier {
             // rskj `newBlockMaxSecondsInTheFuture`; zero turns the rule off. On
             // the header alone, as rskj's `BlockValidatorImpl` and its header
             // sync run it: a block no later than its parent is one rskj imports.
-            .with_static_rule(TimestampRule::new(config.max_future_block_time))
+            .with_static_rule(TimestampRule::with_clock(
+                config.max_future_block_time,
+                clock.clone(),
+            ))
             .with_static_rule(block_rules::ExtraDataRule::default())
             // rskj's `BlockHeaderVersionRule`, which `RskContext` puts in both
             // the block rule list and the snap one. Rustock computed the
@@ -271,10 +295,12 @@ impl HeaderVerifier {
             .with_parent_rule(BlockParentGasLimitRule { config: config.clone() })
             .with_parent_rule(block_rules::PrevMinGasPriceRule)
             .with_parent_rule(DifficultyRule { config: config.clone() });
-        verifier.uncle_rules = uncles::rsk_header_rules(config.clone());
-        verifier.relay_parent_rules =
-            vec![Box::new(TimestampRule::new(config.max_future_block_time))];
-        verifier.uncle_parent_rules = uncles::rsk_parent_rules(config);
+        verifier.uncle_rules = uncles::rsk_header_rules_with_clock(config.clone(), clock.clone());
+        verifier.relay_parent_rules = vec![Box::new(TimestampRule::with_clock(
+            config.max_future_block_time,
+            clock.clone(),
+        ))];
+        verifier.uncle_parent_rules = uncles::rsk_parent_rules_with_clock(config, clock);
         verifier
     }
 
@@ -300,6 +326,12 @@ impl HeaderVerifier {
     /// The rules that judge an uncle against its own parent.
     pub fn uncle_parent_rules(&self) -> &[Box<dyn ParentHeaderValidator>] {
         &self.uncle_parent_rules
+    }
+
+    /// The extra rules a block faces before it is taken and relayed, which
+    /// `BlockValidatorImpl` does not run. See [`Self::verify_for_relay`].
+    pub fn relay_parent_rules(&self) -> &[Box<dyn ParentHeaderValidator>] {
+        &self.relay_parent_rules
     }
 
     /// Runs the rules an uncle faces on its own, for a caller that does not
@@ -393,7 +425,7 @@ pub mod header_rules;
 pub mod difficulty;
 pub mod merged_mining;
 
-pub use header_rules::{BlockNumberRule, ParentHashRule, TimestampRule, GasUsedRule, GasLimitRule, BlockParentGasLimitRule, HeaderVersionRule};
+pub use header_rules::{BlockNumberRule, Clock, ParentHashRule, TimestampRule, GasUsedRule, GasLimitRule, BlockParentGasLimitRule, HeaderVersionRule};
 pub use difficulty::DifficultyRule;
 pub use merged_mining::{BitcoinTimestampRule, MergedMiningRule};
 pub use block_rules::{
