@@ -1,16 +1,17 @@
-//! `rsk_estimateGasWithNodes` and `rsk_getTrieValues`: a gas estimate a client
-//! can check for itself.
+//! `rsk_callWithProof` and `rsk_getTrieValues`: a local call a client can
+//! check for itself.
 //!
 //! # What the method adds
 //!
-//! `eth_estimateGas` returns a number. A client that cannot execute the
-//! transaction — a light client holding only headers — has no way to tell a
-//! correct estimate from a fabricated one, and gas estimation is exactly
-//! where a hostile node profits from lying: too low and the transaction runs
-//! out of gas, burning the fee; too high and the user overpays.
+//! `eth_call` returns some bytes and `eth_estimateGas` returns a number. A
+//! client that cannot execute the transaction — a light client holding only
+//! headers — has no way to tell either from a fabrication, and gas
+//! estimation in particular is where a hostile node profits from lying: too
+//! low and the transaction runs out of gas, burning the fee; too high and
+//! the user overpays.
 //!
-//! This method answers the same question and also returns **every unitrie
-//! node the estimating execution read**. The nodes are self-proving: each is
+//! This method runs the same call and also returns **every unitrie node the
+//! execution read**. The nodes are self-proving: each is
 //! addressed by the hash of its own message, so a client that holds a header
 //! it validated can start at that header's state root, walk only references
 //! it has already verified, re-execute the call locally, and recompute the
@@ -20,6 +21,19 @@
 //! No Merkle branches accompany the nodes, for the same reason
 //! `rsk_getStateNodes` sends none: content addressing *is* the proof, and
 //! branches would be the same nodes a second time.
+//!
+//! # Why the name is not about gas
+//!
+//! The method was `rsk_estimateGasWithNodes` while the estimate was all it
+//! answered. One execution establishes more than that, and all of it is
+//! already paid for: the gas, the derivation the estimator used, the
+//! program's output, and the witness that proves any of them. Naming it
+//! after one of its outputs would mean a second, near-identical method the
+//! first time a caller wanted another — with its own witness, its own
+//! execution, and the two free to disagree.
+//!
+//! So: `rsk_callWithProof`. It performs a local call and proves it. The gas
+//! estimate is the first service, not the definition.
 //!
 //! # One execution, one node set
 //!
@@ -65,6 +79,32 @@
 //! `values` differs. A server whose answer depended on what the client
 //! claimed to have cached would be a server whose answer the client cannot
 //! check.
+//!
+//! # The output, and the gas limit it was produced at
+//!
+//! `includeOutput` adds what the program returned. It is off unless asked
+//! for: the output is free to *produce*, since the execution made it either
+//! way, but not free to transmit, and a verifying client recomputes it from
+//! the witness as a side effect of checking the gas. A wallet that wants the
+//! bytes without a second round trip through `eth_call` asks for them.
+//!
+//! One caveat, and it is not theoretical. This method runs at
+//! `rpc.gasEstimationCap`'s 6,800,000, because its first job is the estimate
+//! and that is where rskj's estimator runs. `eth_call` defaults to
+//! `rpc.callGasCap`'s 10,000,000. A program that reads `GAS` therefore sees
+//! a different number under each, and the outputs differ accordingly. A
+//! caller comparing the two has to equalise the limit; a caller using this
+//! one alone has the limit it ran at, which is the one the estimate
+//! describes.
+//!
+//! `success` travels with the output because the estimate alone does not say
+//! whether the program ended well: one that fails without reverting is still
+//! estimated, at everything it was given, and its output is whatever it had
+//! produced by then. A REVERT is different again and never reaches this
+//! path -- it is answered as `eth_call` and `eth_estimateGas` answer one,
+//! with the `-32015` error carrying the revert data, because a caller
+//! reading a result object rather than an error would otherwise take a gas
+//! figure for a transaction that cannot be sent.
 //!
 //! # Why the Bridge is excluded
 //!
@@ -262,16 +302,31 @@ fn classify(read: &HashMap<Vec<u8>, Vec<u8>>) -> (Vec<Vec<u8>>, Vec<(B256, Vec<u
     (nodes, values)
 }
 
-/// What `options` asked for about long values.
-struct LongValueOptions {
+/// What `options` asked for.
+///
+/// Everything here is about *what travels*, never about what is executed.
+/// None of these fields can move `gasEstimate`, `derivation`, `nodes` or
+/// `valueHashes` by a byte, and the tests pin that: an answer that varied
+/// with what the client asked to be sent would be an answer the client
+/// cannot check against its own re-execution.
+struct ProofOptions {
     include: bool,
     known: HashSet<B256>,
+    /// Send what the program returned.
+    ///
+    /// Off unless asked for, which is the one default here that is not
+    /// simply "everything". The output is free to *produce* -- the execution
+    /// made it either way -- but not free to transmit, and a verifying
+    /// client recomputes it from the witness as a side effect of checking
+    /// the gas, so for that client it is redundant. A wallet that wants the
+    /// bytes and not a second round trip through `eth_call` asks for them.
+    include_output: bool,
 }
 
-impl LongValueOptions {
+impl ProofOptions {
     /// The default: every blob travels, and the response stands alone.
     fn everything() -> Self {
-        Self { include: true, known: HashSet::new() }
+        Self { include: true, known: HashSet::new(), include_output: false }
     }
 
     fn read(options: Option<&Value>) -> Result<Self, String> {
@@ -283,6 +338,11 @@ impl LongValueOptions {
         }
         let Some(map) = options.as_object() else {
             return Err("options must be an object".to_string());
+        };
+        let include_output = match map.get("includeOutput") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("includeOutput must be a boolean".to_string()),
         };
         let include = match map.get("includeLongValues") {
             None | Some(Value::Null) => true,
@@ -315,7 +375,7 @@ impl LongValueOptions {
             }
             Some(_) => return Err("knownValueHashes must be an array".to_string()),
         }
-        Ok(Self { include, known })
+        Ok(Self { include, known, include_output })
     }
 
     /// Whether the blob under `hash` travels with the response.
@@ -324,8 +384,12 @@ impl LongValueOptions {
     }
 }
 
-/// `rsk_estimateGasWithNodes(callObject, blockHash[, options])`: the gas
-/// estimate, and the unitrie nodes that produced it.
+/// `rsk_callWithProof(callObject, blockHash[, options])`: a local call, what
+/// it costs, and the unitrie nodes that prove both.
+///
+/// Named for the call rather than the estimate because one execution
+/// establishes several things at once and they must not be allowed to come
+/// from separate executions. See "Why the name is not about gas".
 ///
 /// The second parameter is a **block hash**, not a number and not a tag. A
 /// client verifies the nodes against a state root, and it holds state roots
@@ -335,7 +399,7 @@ impl LongValueOptions {
 ///
 /// A node that does not hold the header, or the state at its state root,
 /// answers null. It does not substitute a nearby block.
-pub fn rsk_estimate_gas_with_nodes(id: Value, params: &Value, state: &RpcState) -> JsonRpcResponse {
+pub fn rsk_call_with_proof(id: Value, params: &Value, state: &RpcState) -> JsonRpcResponse {
     let refuse = |id: Value, message: String| JsonRpcResponse::error(id, INVALID_PARAMS, message);
 
     let arguments = match crate::call::call_arguments(params) {
@@ -349,7 +413,7 @@ pub fn rsk_estimate_gas_with_nodes(id: Value, params: &Value, state: &RpcState) 
     else {
         return refuse(id, "Missing or invalid block hash".to_string());
     };
-    let long_values = match LongValueOptions::read(params.get(2)) {
+    let options = match ProofOptions::read(params.get(2)) {
         Ok(options) => options,
         Err(message) => return refuse(id, message),
     };
@@ -368,10 +432,10 @@ pub fn rsk_estimate_gas_with_nodes(id: Value, params: &Value, state: &RpcState) 
         return JsonRpcResponse::error(
             id,
             INVALID_PARAMS,
-            "rsk_estimateGasWithNodes does not estimate calls to the Bridge: \
-             the Bridge serves Bitcoin headers from an in-memory cache, so an \
-             execution that hits it reads state the node set cannot carry. \
-             Use eth_estimateGas, whose answer is unproved.",
+            "rsk_callWithProof does not run calls to the Bridge: the Bridge \
+             serves Bitcoin headers from an in-memory cache, so an execution \
+             that hits it reads state the node set cannot carry. Use \
+             eth_call or eth_estimateGas, whose answers are unproved.",
         );
     }
 
@@ -435,15 +499,21 @@ pub fn rsk_estimate_gas_with_nodes(id: Value, params: &Value, state: &RpcState) 
         );
     }
 
-    let (estimate, telemetry) = match outcome {
-        Ok(outcome) => outcome,
+    let reported = match outcome {
+        Ok(reported) => reported,
         Err(e) => {
             return JsonRpcResponse::error(id, INTERNAL_ERROR, format!("Execution failed: {e}"))
         }
     };
+    let telemetry = reported.telemetry;
 
-    let gas = match estimate {
+    let gas = match reported.estimate {
         GasEstimate::Gas(gas) => gas,
+        // A REVERT is answered as `eth_call` and `eth_estimateGas` answer
+        // one -- the -32015 error carrying the revert data -- rather than as
+        // a success with a witness. The proof would be sound, but a caller
+        // that reads a result object and not an error would take the gas
+        // figure for a transaction that cannot be sent.
         GasEstimate::Reverted(output) => return crate::revert::answer(id, &output),
     };
 
@@ -454,13 +524,11 @@ pub fn rsk_estimate_gas_with_nodes(id: Value, params: &Value, state: &RpcState) 
         values.iter().map(|(h, _)| format!("{h:#x}")).collect();
     let carried: Vec<String> = values
         .iter()
-        .filter(|(h, _)| long_values.carries(h))
+        .filter(|(h, _)| options.carries(h))
         .map(|(_, bytes)| format!("0x{}", hex::encode(bytes)))
         .collect();
 
-    JsonRpcResponse::success(
-        id,
-        json!({
+    let mut answer = json!({
             "gasEstimate": crate::helpers::to_hex_u64(gas),
             "derivation": {
                 "peak": crate::helpers::to_hex_u64(telemetry.max_gas_used),
@@ -478,8 +546,19 @@ pub fn rsk_estimate_gas_with_nodes(id: Value, params: &Value, state: &RpcState) 
                 .collect::<Vec<_>>(),
             "valueHashes": value_hashes,
             "values": carried,
-        }),
-    )
+    });
+
+    if options.include_output {
+        // Beside the output because the estimate alone does not say which
+        // happened: a program that fails without reverting is still
+        // estimated, at everything it was given, and its output is whatever
+        // it had produced by then. A caller reading `output` as a return
+        // value needs to know it is one.
+        answer["output"] = json!(crate::helpers::to_hex_bytes(&reported.output));
+        answer["success"] = json!(reported.success);
+    }
+
+    JsonRpcResponse::success(id, answer)
 }
 
 /// `rsk_getTrieValues([hashes])`: the bytes stored under each hash, or null.

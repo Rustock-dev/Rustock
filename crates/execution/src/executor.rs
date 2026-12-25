@@ -53,6 +53,26 @@ pub enum GasEstimate {
     Reverted(Vec<u8>),
 }
 
+/// One estimating execution, reported in full.
+///
+/// `estimate` is the whole of what `eth_estimateGas` answers with. The rest
+/// is what the same execution already established and that method discards:
+/// a proving method hands it to the client rather than making the client
+/// rediscover it, and none of it is evidence -- a verifier re-executing the
+/// witness recomputes every field here for itself.
+#[derive(Debug, Clone)]
+pub struct ReportedEstimate {
+    pub estimate: GasEstimate,
+    pub telemetry: crate::gas_estimator::EstimateTelemetry,
+    /// What the program returned. Empty for a transfer, the revert data for
+    /// a revert, the return data otherwise.
+    pub output: Vec<u8>,
+    /// Whether the program ended well. A failure that is not a REVERT is
+    /// still estimated -- at everything it was given -- so the estimate
+    /// alone does not say which happened.
+    pub success: bool,
+}
+
 /// Who a local call is from: the sender it names, or nobody. rskj runs a call
 /// that names no sender from its null address, which is not the zero address
 /// (`RskHandler`'s `no_sender`). An `Address` is a sender named.
@@ -777,19 +797,23 @@ impl RskExecutor {
         cap: u64,
     ) -> Result<GasEstimate, ExecutionError> {
         self.estimate_gas_exact_reported(header, tx, sender, state_root, trie_store, cap)
-            .map(|(estimate, _)| estimate)
+            .map(|reported| reported.estimate)
     }
 
-    /// [`Self::estimate_gas_exact`], and the telemetry the answer came from.
+    /// [`Self::estimate_gas_exact`], and everything else the one execution
+    /// already knows.
     ///
-    /// `rsk_estimateGasWithNodes` publishes the telemetry so a verifying
-    /// client can check *which* of the estimator's rules produced the number
-    /// rather than rediscovering it. That is the only reason this exists as a
-    /// separate entry point: the estimate itself must stay one execution and
-    /// one derivation, so `estimate_gas_exact` delegates here rather than the
-    /// two of them each applying the rules. Two copies of these four branches
-    /// would be two things to keep in step, and the proving method would be
-    /// the one that drifted.
+    /// `rsk_callWithProof` publishes the telemetry so a verifying client can
+    /// check *which* of the estimator's rules produced the number rather than
+    /// rediscovering it, and can return the program's output, which that
+    /// execution produced and `estimate_gas_exact` throws away.
+    ///
+    /// That is the only reason this exists as a separate entry point. The
+    /// estimate must stay one execution and one derivation, so
+    /// `estimate_gas_exact` delegates here rather than the two of them each
+    /// applying the rules below. Two copies of these four branches would be
+    /// two things to keep in step, and the proving method would be the one
+    /// that drifted.
     pub fn estimate_gas_exact_reported(
         &self,
         header: &Header,
@@ -798,19 +822,25 @@ impl RskExecutor {
         state_root: &TrieNode,
         trie_store: Arc<dyn TrieStore>,
         cap: u64,
-    ) -> Result<(GasEstimate, crate::gas_estimator::EstimateTelemetry), ExecutionError> {
+    ) -> Result<ReportedEstimate, ExecutionError> {
         let (result, telemetry) =
             self.execute_tx_for_estimate(header, tx, sender, state_root, trie_store, true)?;
+        let reported = |estimate| ReportedEstimate {
+            estimate,
+            telemetry,
+            output: result.output.clone(),
+            success: result.success,
+        };
         if result.reverted {
-            return Ok((GasEstimate::Reverted(result.output), telemetry));
+            return Ok(reported(GasEstimate::Reverted(result.output.clone())));
         }
         if tx.to.is_empty() && tx.input.is_empty() {
-            return Ok((GasEstimate::Gas(0), telemetry));
+            return Ok(reported(GasEstimate::Gas(0)));
         }
         if !result.success {
-            return Ok((GasEstimate::Gas(result.gas_used.min(cap)), telemetry));
+            return Ok(reported(GasEstimate::Gas(result.gas_used.min(cap))));
         }
-        Ok((GasEstimate::Gas(telemetry.estimate(cap)), telemetry))
+        Ok(reported(GasEstimate::Gas(telemetry.estimate(cap))))
     }
 
     /// The same execution as `execute_tx_inner`, with the gas-estimation

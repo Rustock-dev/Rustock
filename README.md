@@ -299,9 +299,9 @@ The RPC server is compatible with rskj's JSON-RPC 2.0 interface. Supported metho
   the slot's key, or from where the key leaves the trie, up to the block's state root
 - `rsk_getStateNodes(blockHash, [keys])`: for each raw unitrie key, the nodes from where its walk ends up to the state root
   of that block, or null if the node doesn't hold that state
-- `rsk_estimateGasWithNodes(call, blockHash[, options])`: the gas estimate, and every unitrie node the estimating
-  execution read, so a client holding only headers can re-execute the call locally and check the number. Calls to the
-  Bridge are refused, because it serves Bitcoin headers from a cache the witness cannot carry
+- `rsk_callWithProof(call, blockHash[, options])`: a local call, its gas estimate, and every unitrie node the execution
+  read, so a client holding only headers can re-execute it and check both. `includeOutput` adds what the program
+  returned. Calls to the Bridge are refused, because it serves Bitcoin headers from a cache the witness cannot carry
 - `rsk_getTrieValues([hashes])`: the bytes under each hash, or null. No block parameter — a trie value is the same bytes
   at every block, so it caches forever. Lets a client omit contract code from an estimate it has already seen
 - `rsk_getBlockNumberByHash(hash)`: the block's number on the chain the node follows, or null
@@ -373,7 +373,10 @@ The RPC server is compatible with rskj's JSON-RPC 2.0 interface. Supported metho
   how fresh and how deep its own state is. Note that **running `--spv` and
   serving an SPV wallet are opposite roles**: the first holds no trie and
   asks peers, the second holds the trie and answers. See
-  [docs/serving-an-spv-wallet.md](docs/serving-an-spv-wallet.md).
+  [docs/serving-an-spv-wallet.md](docs/serving-an-spv-wallet.md). The four
+  methods a client can check for itself — storage nodes, state nodes, trie
+  values, and a gas estimate with the nodes that produced it — are described
+  one by one in [docs/light-client-rpc.md](docs/light-client-rpc.md).
 
 **Unsupported** (returns error): mining (`eth_sendTransaction`, `eth_sign`, compilers), and the `personal_*`, `evm_*`, `db_*` namespaces.
 

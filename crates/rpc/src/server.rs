@@ -19,7 +19,7 @@ use tracing::info;
 use crate::evm;
 use crate::txpool;
 use crate::types::*;
-use crate::estimate_nodes;
+use crate::call_proof;
 use crate::{admin, call, debug, eth, logs, mnr, net, proof, rsk, sco, sign, state, trace, tx, web3};
 
 /// Trait for submitting raw transactions, allowing the RPC layer to use
@@ -358,8 +358,8 @@ fn is_heavy(method: &str) -> bool {
     matches!(
         method,
         // Executes a transaction, and additionally records every node it
-        // read, so it is at least as expensive as the estimate it wraps.
-        "eth_call" | "eth_estimateGas" | "rsk_estimateGasWithNodes"
+        // read, so it is at least as expensive as the call it wraps.
+        "eth_call" | "eth_estimateGas" | "rsk_callWithProof"
     )
 }
 
@@ -406,9 +406,7 @@ async fn dispatch_heavy(state: &RpcState, req: JsonRpcRequest) -> JsonRpcRespons
         let _permit = permit;
         match method.as_str() {
             "eth_call" => call::eth_call(call_id, &params, &st),
-            "rsk_estimateGasWithNodes" => {
-                estimate_nodes::rsk_estimate_gas_with_nodes(call_id, &params, &st)
-            }
+            "rsk_callWithProof" => call_proof::rsk_call_with_proof(call_id, &params, &st),
             _ => call::eth_estimate_gas(call_id, &params, &st),
         }
     });
@@ -613,10 +611,8 @@ async fn route(state: &RpcState, req: JsonRpcRequest) -> JsonRpcResponse {
         // Reached here only when `is_heavy` did not route it to a blocking
         // worker -- a direct dispatch in a test. The real path is
         // `dispatch_heavy`.
-        "rsk_estimateGasWithNodes" => {
-            estimate_nodes::rsk_estimate_gas_with_nodes(id, params, state)
-        }
-        "rsk_getTrieValues" => estimate_nodes::rsk_get_trie_values(id, params, state),
+        "rsk_callWithProof" => call_proof::rsk_call_with_proof(id, params, state),
+        "rsk_getTrieValues" => call_proof::rsk_get_trie_values(id, params, state),
         "rsk_nodeStatus" => rsk::rsk_node_status(id, state).await,
         "rsk_getBlockNumberByHash" => rsk::rsk_get_block_number_by_hash(id, params, &state.store),
         "rsk_getRawBlocks" => rsk::rsk_get_raw_blocks(id, params, &state.store),
