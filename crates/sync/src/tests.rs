@@ -9025,7 +9025,16 @@ pub(crate) fn compressed(
     Header {
         logs_bloom: Default::default(),
         extension_data: Some(Bytes::from(slot)),
-        version_fields: None,
+        // The version the commitment names, as decoding a compressed header
+        // yields it (#449), with neither edges nor base event -- those are
+        // what the commitment commits to. Built by hand here, so it has to
+        // be written out, or the header reads back from a store as one this
+        // node could not have decoded.
+        version_fields: Some(rustock_core::types::header::HeaderVersionFields {
+            version: extension.version(),
+            edges: None,
+            base_event: None,
+        }),
         umm_root: Some(Bytes::new()),
         bitcoin_merged_mining_header: Some(Bytes::from(vec![0u8; 80])),
         bitcoin_merged_mining_merkle_proof: Some(Bytes::new()),

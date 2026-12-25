@@ -90,6 +90,17 @@ fn versioned(
     header
 }
 
+/// What a header read compressed reports: the version slot 6 names, and no
+/// edges or base event, since those are what its commitment commits *to*
+/// rather than what the encoding carries.
+fn version_only(version: u8) -> HeaderVersionFields {
+    HeaderVersionFields {
+        version,
+        edges: None,
+        base_event: None,
+    }
+}
+
 /// rskj's test bloom: its first four bytes set.
 fn bloom() -> Bloom {
     let mut bytes = [0u8; 256];
@@ -391,7 +402,10 @@ fn a_compressed_version_1_header_with_mining_fields_reads_back() {
     let read = round_trip(&header, &encoded, &heights, HeaderForm::Compressed);
     assert_eq!(commitment(&read), commitment(&header));
     assert_eq!(commitment(&read).version, 1);
-    assert_eq!(read.version_fields, None);
+    // The version slot 6 names, and neither edges nor base event: those are
+    // what the commitment commits to, not what this encoding carries. rskj's
+    // compressed V1 answers `getVersion()` with 1 in the same way (#449).
+    assert_eq!(read.version_fields, Some(version_only(1)));
     assert_eq!(read.logs_bloom, Bloom::ZERO);
     assert_eq!(read.umm_root, Some(Bytes::new()));
 }
@@ -413,7 +427,7 @@ fn a_compressed_version_1_header_commits_to_its_edges() {
         read.extension_commitment().unwrap().unwrap(),
         ExtensionCommitment::from_extension_data(&extension.create_extension_data()).unwrap()
     );
-    assert_eq!(read.version_fields, None);
+    assert_eq!(read.version_fields, Some(version_only(1)));
     assert_eq!(read.logs_bloom, Bloom::ZERO);
 }
 
@@ -570,7 +584,11 @@ fn a_compressed_version_2_header_commits_to_its_base_event() {
         let read = round_trip(&header, &encoded, &heights, HeaderForm::Compressed);
         assert_eq!(commitment(&read), commitment(&header));
         assert_eq!(commitment(&read).version, 2);
-        assert_eq!(read.version_fields, None, "UMM {umm}, edges {edges}");
+        assert_eq!(
+            read.version_fields,
+            Some(version_only(2)),
+            "UMM {umm}, edges {edges}"
+        );
         assert_eq!(read.umm_root, header.umm_root);
     }
 }

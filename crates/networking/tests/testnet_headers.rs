@@ -106,7 +106,17 @@ fn a_chains_headers_go_to_a_peer_compressed() {
         panic!("two headers");
     };
     assert_eq!(arrived.hash(), full.hash());
-    assert!(arrived.extension_data.is_some() && arrived.version_fields.is_none());
+    // Held compressed: the commitment, and the version it names (#449). Not
+    // the edges or the base event, which are what the commitment commits to.
+    assert!(arrived.extension_data.is_some());
+    assert_eq!(
+        arrived.version_fields,
+        full.version_fields.as_ref().map(|v| HeaderVersionFields {
+            version: v.version,
+            edges: None,
+            base_event: None,
+        })
+    );
     assert_eq!(arrived.encode_compressed(), full.encode_compressed());
     let extension = full.extension().expect("a versioned header's own");
     assert_eq!(

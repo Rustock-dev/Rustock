@@ -2471,3 +2471,96 @@ fn no_variation_on_a_real_header_panics() {
         }
     }
 }
+
+// ===== The clock a verifier reads (#459) =====
+
+/// **A supplied clock reaches every rule the verifier builds**, not just the
+/// one on the trunk header.
+///
+/// `default_rsk` builds a `TimestampRule` four times over -- trunk, uncle,
+/// uncle-parent and relay -- and a caller that cannot call
+/// `SystemTime::now()` needs all four to take its clock. Rebuilding the list
+/// by hand to swap one of them is what this exists to make unnecessary: the
+/// copy drifts, and a rule that drifts out of it is a rule the light client
+/// silently stops applying.
+#[test]
+fn a_supplied_clock_reaches_every_timestamp_rule() {
+    use crate::validation::Clock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = {
+        let reads = reads.clone();
+        Clock::Supplied(Arc::new(move || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            NOW
+        }))
+    };
+
+    // Mainnet, where the rule is on: regtest's zero offset would turn it off
+    // and read no clock at all, which is the other half of the bug.
+    let config = Arc::new(crate::config::ChainConfig::mainnet());
+    let verifier = HeaderVerifier::default_rsk_with_clock(config, counted);
+
+    let header = at(NOW);
+    let parent = at(NOW - 1);
+    for rule in verifier.static_rules() {
+        let _ = rule.validate(&header);
+    }
+    for rule in verifier.uncle_rules() {
+        let _ = rule.validate(&header);
+    }
+    for rule in verifier.uncle_parent_rules() {
+        let _ = rule.validate_with_parent(&header, &parent);
+    }
+    for rule in verifier.relay_parent_rules() {
+        let _ = rule.validate_with_parent(&header, &parent);
+    }
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        4,
+        "trunk, uncle, uncle-parent and relay each read the supplied clock"
+    );
+}
+
+/// A supplied clock is the clock: a header from the future is refused
+/// against it, and accepted once the clock passes it. Nothing here consults
+/// the machine's own time.
+#[test]
+fn the_supplied_clock_decides_what_is_in_the_future() {
+    use crate::validation::{Clock, HeaderValidator};
+
+    let ahead = at(NOW + 1_000);
+    let before = TimestampRule::with_clock(60, Clock::fixed(NOW));
+    assert!(
+        matches!(
+            before.validate(&ahead),
+            Err(ValidationError::TimestampInFuture { .. })
+        ),
+        "1,000s ahead of a clock allowing 60"
+    );
+    let after = TimestampRule::with_clock(60, Clock::fixed(NOW + 1_000));
+    assert!(after.validate(&ahead).is_ok(), "the clock caught up");
+}
+
+/// **A rule that is off reads no clock at all.**
+///
+/// Regtest sets `max_future_block_time` to 0, and the rule returned early on
+/// that -- but only *after* reading the clock, so a target without one
+/// panicked for a value it was about to discard (#459). The order is the fix,
+/// and a clock that panics when read is how it is pinned.
+#[test]
+fn a_rule_that_is_off_never_reads_the_clock() {
+    use crate::validation::{Clock, HeaderValidator, ParentHeaderValidator};
+    use std::sync::Arc;
+
+    let no_clock = Clock::Supplied(Arc::new(|| -> u64 {
+        panic!("a rule that is off must not read the clock");
+    }));
+    let off = TimestampRule::with_clock(0, no_clock);
+    assert!(off.validate(&at(NOW + 1_000_000)).is_ok());
+    assert!(off
+        .validate_with_parent(&at(NOW), &at(NOW + 1_000))
+        .is_ok());
+}
