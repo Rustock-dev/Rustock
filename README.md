@@ -373,7 +373,10 @@ The RPC server is compatible with rskj's JSON-RPC 2.0 interface. Supported metho
   how fresh and how deep its own state is. Note that **running `--spv` and
   serving an SPV wallet are opposite roles**: the first holds no trie and
   asks peers, the second holds the trie and answers. See
-  [docs/serving-an-spv-wallet.md](docs/serving-an-spv-wallet.md).
+  [docs/serving-an-spv-wallet.md](docs/serving-an-spv-wallet.md). The four
+  methods a client can check for itself — storage nodes, state nodes, trie
+  values, and a gas estimate with the nodes that produced it — are described
+  one by one in [docs/light-client-rpc.md](docs/light-client-rpc.md).
 
 **Unsupported** (returns error): mining (`eth_sendTransaction`, `eth_sign`, compilers), and the `personal_*`, `evm_*`, `db_*` namespaces.
 
