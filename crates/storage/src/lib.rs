@@ -2651,6 +2651,13 @@ mod tests {
         let compressed = Header {
             extension_data: Some(Bytes::from(slot)),
             umm_root: Some(Bytes::new()),
+            // Version 1, as the commitment above names it and as decoding
+            // one yields it (#449). Built by hand, so it is written out.
+            version_fields: Some(rustock_core::types::header::HeaderVersionFields {
+                version: 1,
+                edges: None,
+                base_event: None,
+            }),
             ..dummy_header(1)
         }
         .with_activations(&regtest);
@@ -2720,6 +2727,17 @@ mod tests {
         let held = Header {
             umm_root: Some(Bytes::new()),
             extension_data: Some(Bytes::from(slot)),
+            // The version the commitment above names, as decoding one yields
+            // it (#449). A header held compressed reports its version and
+            // carries neither edges nor base event: those are what the
+            // commitment commits to. Built by hand here, so it has to be
+            // written out, or this reads back as a header this node could
+            // not have decoded in the first place.
+            version_fields: Some(HeaderVersionFields {
+                version: 2,
+                edges: None,
+                base_event: None,
+            }),
             ..dummy_header(6)
         }
         .with_activations(&regtest);

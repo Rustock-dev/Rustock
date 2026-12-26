@@ -11,7 +11,15 @@ workspace = true
 # Only for the chain-event broadcast channel: the sync service publishes and
 # the RPC layer's subscriptions consume, and neither crate depends on the
 # other, so the type has to live where both can see it.
-tokio = { workspace = true }
+#
+# Deliberately not `workspace = true`. The workspace takes tokio with `full`,
+# which pulls in `net` and so `mio`, and mio refuses to build for
+# `wasm32-unknown-unknown`. This crate is the header, proof and validation
+# layer a browser wallet wants, and `sync` is the whole of what it uses, so
+# it takes that alone. A member can add features to a workspace dependency
+# but cannot remove them, which is why the version is repeated here --
+# keep it in step with the workspace's.
+tokio = { version = "1.53.3", default-features = false, features = ["sync"] }
 alloy-primitives = { workspace = true }
 alloy-rlp = { workspace = true }
 anyhow = { workspace = true }

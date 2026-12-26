@@ -803,7 +803,25 @@ impl Header {
                 .edges
                 .as_deref()
                 .map(crate::types::header_extension::shorts_to_rlp);
-            if form == HeaderForm::Stored {
+            if self.extension_data.is_some() {
+                // **A header held compressed carries no trailing field, in
+                // any form.** Slot 6 already wrote its commitment, which is
+                // where its version lives; it has no edges and no base event
+                // to follow, because those are what the commitment commits
+                // *to*. Its two encodings are the same bytes.
+                //
+                // This arm exists because such a header now reports its
+                // version (#449), and every branch below keys off
+                // `version_fields` being present. Without it the full
+                // encoding gained a trailing version byte that rskj never
+                // writes -- which changes the header's hash, and so would
+                // have been a consensus bug introduced by a fix to a
+                // light-client bug.
+                if form == HeaderForm::Stored {
+                    // The store still marks it, so it reads back as one.
+                    [STORED_LAYOUT].as_slice().encode(&mut list);
+                }
+            } else if form == HeaderForm::Stored {
                 // This node's own layout, which reads back as this header
                 // whatever rskj would make of it: the version after a mark,
                 // then the edges and the base event, each an empty list
@@ -1040,12 +1058,36 @@ impl Header {
         // whatever is there as the bloom, and no rule reads an uncle's.
         let mut logs_bloom = Bloom::ZERO;
         let mut extension_data = None;
-        let mut version_fields = None;
+        // Both arms set it: a compressed header's version comes from the
+        // commitment in slot 6, a full one's from the trailing fields.
+        let version_fields;
         match version {
             Some(1 | 2) if compressed => {
                 let mut encoded = Vec::new();
                 slot6.unwrap_or_default().encode(&mut encoded);
                 extension_data = Some(Bytes::from(encoded));
+                // The version too, which slot 6 names: the commitment is
+                // `RLP([version, extensionHash])`, so a compressed header
+                // states its version as plainly as a full one does. Leaving
+                // this `None` made `HeaderVersionRule` read 0 and refuse
+                // every header `rsk_getRawBlocks` serves after RSKIP-351
+                // (#449) -- the node never noticed, because it validates
+                // full blocks, but anything verifying the headers this node
+                // serves did, on every block.
+                //
+                // rskj agrees: its compressed V1 and V2 headers answer
+                // `getVersion()` with their version, not with 0.
+                //
+                // The edges and the base event genuinely are not in this
+                // encoding -- they are what the commitment commits *to* --
+                // so they stay `None`, and `literal_extension` still
+                // declines to rebuild an extension this header does not
+                // carry.
+                version_fields = version.map(|version| HeaderVersionFields {
+                    version,
+                    edges: None,
+                    base_event: None,
+                });
             }
             _ => {
                 // rskj's V1 and V2 hash their bloom into their extension's
@@ -3525,12 +3567,18 @@ mod versioned_wire_header_tests {
         ] {
             assert!(read(slot6).is_err(), "{what}");
         }
-        // Version 2, the first byte of a longer item.
+        // Version 2, the first byte of a longer item. The header reports it
+        // (#449), and carries the commitment rather than the fields.
+        let two = Some(HeaderVersionFields {
+            version: 2,
+            edges: None,
+            base_event: None,
+        });
         let longer = read(&[0xc3, 0x82, 0x02, 0x99]).unwrap();
-        assert!(longer.extension_data.is_some() && longer.version_fields.is_none());
+        assert!(longer.extension_data.is_some() && longer.version_fields == two);
         // Version 2, the first item's, of two.
         let first = read(&[0xc2, 0x02, 0x03]).unwrap();
-        assert!(first.extension_data.is_some() && first.version_fields.is_none());
+        assert!(first.extension_data.is_some() && first.version_fields == two);
         // Any other version is a V0's.
         let v0 = read(&[0xc1, 0x03]).unwrap();
         assert_eq!(v0.extension_data, None);
@@ -3770,5 +3818,64 @@ mod versioned_wire_header_tests {
         items[17] = element(&[0xff, 0x03]);
         let bytes = list_of(&items);
         assert!(Header::decode_in(&mut bytes.as_slice(), &testnet, HeaderForm::Stored).is_err());
+    }
+
+    /// **A header this node serves must pass this node's own verifier.**
+    ///
+    /// `rsk_getRawBlocks` sends headers in the compressed form, and a light
+    /// client checks them with `HeaderVerifier::default_rsk`. Before #449 a
+    /// compressed header decoded with no `version_fields`, so
+    /// `HeaderVersionRule` read version 0 and refused every header after
+    /// RSKIP-351 -- `Header version is 0, but block N requires 2`. The node
+    /// never noticed, because it validates blocks in full.
+    ///
+    /// The commitment in slot 6 is `RLP([version, extensionHash])`, so the
+    /// version was there to be read all along; nothing reads it.
+    #[test]
+    fn a_compressed_header_states_its_version_and_passes_the_version_rule() {
+        use crate::validation::header_rules::HeaderVersionRule;
+        use crate::validation::HeaderValidator;
+
+        let full = from_the_network(V2_FULL);
+        let compressed = from_peers(V2_COMPRESSED);
+        assert_eq!(compressed.hash(), full.hash(), "the same header");
+
+        assert_eq!(
+            compressed.version_fields.as_ref().map(|v| v.version),
+            Some(2),
+            "the version slot 6 names"
+        );
+        // And not the fields the commitment commits to, which this encoding
+        // does not carry.
+        let fields = compressed.version_fields.as_ref().unwrap();
+        assert_eq!((fields.edges.as_ref(), fields.base_event.as_ref()), (None, None));
+
+        // The rule the light client runs, at the header's own height.
+        let config = std::sync::Arc::new(crate::config::ChainConfig::testnet());
+        let rule = HeaderVersionRule { config };
+        assert_eq!(
+            rule.validate(&compressed),
+            Ok(()),
+            "a header this node serves must verify here"
+        );
+        assert_eq!(rule.validate(&full), Ok(()), "and so must the full one");
+    }
+
+    /// The fix must not have moved a byte of either encoding: a header held
+    /// compressed has one form, and its hash is taken from those bytes.
+    ///
+    /// This is the guard that caught the first attempt. Reporting the version
+    /// made the *full* encoding grow a trailing version byte rskj never
+    /// writes -- turning a light-client bug into a consensus one.
+    #[test]
+    fn reporting_the_version_moves_no_byte_of_either_encoding() {
+        let hex = |text: &str| alloy_primitives::hex::decode(text).unwrap();
+        let compressed = from_peers(V2_COMPRESSED);
+
+        let mut full_form = Vec::new();
+        compressed.encode(&mut full_form);
+        assert_eq!(full_form, hex(V2_COMPRESSED), "no trailing version field");
+        assert_eq!(compressed.encode_compressed(), hex(V2_COMPRESSED));
+        assert_eq!(compressed.hash(), from_the_network(V2_FULL).hash());
     }
 }
