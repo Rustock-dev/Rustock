@@ -47,6 +47,19 @@ pub enum BlockHeaderExtension {
         edges: Option<Vec<i16>>,
         base_event: Option<Vec<u8>>,
     },
+    /// RSKIP-MMR: version 2's fields with the MMR root prepended.
+    ///
+    /// `mmr_root` is carried raw rather than hashed. RSKIP-351 recommends
+    /// hashing a field of 32 bytes or more so a verifier need not be sent a
+    /// large value it may already hold; that reasoning does not reach a value
+    /// which is already a 32-byte digest, where hashing again would only add a
+    /// preimage the verifier must then be given.
+    V3 {
+        logs_bloom: Vec<u8>,
+        edges: Option<Vec<i16>>,
+        base_event: Option<Vec<u8>>,
+        mmr_root: B256,
+    },
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -178,7 +191,7 @@ impl ExtensionCommitment {
             return Err(ExtensionError::NotAPair);
         }
         let version = items[0].first().copied().unwrap_or(0);
-        if version != 0x1 && version != 0x2 {
+        if !matches!(version, 0x1 | 0x2 | 0x3) {
             return Err(ExtensionError::UnknownVersion(version));
         }
         if items[1].len() != 32 {
@@ -198,28 +211,40 @@ impl BlockHeaderExtension {
         match self {
             BlockHeaderExtension::V1 { .. } => 0x1,
             BlockHeaderExtension::V2 { .. } => 0x2,
+            BlockHeaderExtension::V3 { .. } => 0x3,
         }
     }
 
     pub fn logs_bloom(&self) -> &[u8] {
         match self {
             BlockHeaderExtension::V1 { logs_bloom, .. }
-            | BlockHeaderExtension::V2 { logs_bloom, .. } => logs_bloom,
+            | BlockHeaderExtension::V2 { logs_bloom, .. }
+            | BlockHeaderExtension::V3 { logs_bloom, .. } => logs_bloom,
         }
     }
 
     pub fn edges(&self) -> Option<&[i16]> {
         match self {
-            BlockHeaderExtension::V1 { edges, .. } | BlockHeaderExtension::V2 { edges, .. } => {
-                edges.as_deref()
-            }
+            BlockHeaderExtension::V1 { edges, .. }
+            | BlockHeaderExtension::V2 { edges, .. }
+            | BlockHeaderExtension::V3 { edges, .. } => edges.as_deref(),
         }
     }
 
     pub fn base_event(&self) -> Option<&[u8]> {
         match self {
             BlockHeaderExtension::V1 { .. } => None,
-            BlockHeaderExtension::V2 { base_event, .. } => base_event.as_deref(),
+            BlockHeaderExtension::V2 { base_event, .. }
+            | BlockHeaderExtension::V3 { base_event, .. } => base_event.as_deref(),
+        }
+    }
+
+    /// The MMR root a version-3 body carries, and `None` for the versions
+    /// that have no such field.
+    pub fn mmr_root(&self) -> Option<B256> {
+        match self {
+            BlockHeaderExtension::V3 { mmr_root, .. } => Some(*mmr_root),
+            _ => None,
         }
     }
 
@@ -230,8 +255,17 @@ impl BlockHeaderExtension {
     /// (empty when unset), edges only when `Some`.
     fn trailing_elements(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        if let BlockHeaderExtension::V2 { base_event, .. } = self {
-            out.push(encode_element(base_event.as_deref().unwrap_or(&[])));
+        // V3 emits its own field and then delegates, so the root precedes the
+        // base event exactly as the base event precedes the edges.
+        if let BlockHeaderExtension::V3 { mmr_root, .. } = self {
+            out.push(encode_element(mmr_root.as_slice()));
+        }
+        match self {
+            BlockHeaderExtension::V2 { base_event, .. }
+            | BlockHeaderExtension::V3 { base_event, .. } => {
+                out.push(encode_element(base_event.as_deref().unwrap_or(&[])));
+            }
+            BlockHeaderExtension::V1 { .. } => {}
         }
         if let Some(edges) = self.edges() {
             out.push(shorts_to_rlp(edges));
@@ -290,6 +324,7 @@ impl BlockHeaderExtension {
         match version {
             0x1 => Self::v1_from_body(&items[1]),
             0x2 => Self::v2_from_body(&items[1]),
+            0x3 => Self::v3_from_body(&items[1]),
             v => Err(ExtensionError::UnknownVersion(v)),
         }
     }
@@ -317,6 +352,25 @@ impl BlockHeaderExtension {
         })
     }
 
+    fn v3_from_body(body: &[u8]) -> Result<Self, ExtensionError> {
+        let items = decode_list_items(body)?;
+        if items.len() < 3 {
+            return Err(ExtensionError::Malformed);
+        }
+        // The root is a fixed 32 bytes. A short or long element is a body
+        // laid out for a different version, and reading it as a root would
+        // give a commitment nothing can reproduce.
+        if items[1].len() != 32 {
+            return Err(ExtensionError::Malformed);
+        }
+        Ok(BlockHeaderExtension::V3 {
+            logs_bloom: items[0].clone(),
+            mmr_root: B256::from_slice(&items[1]),
+            base_event: Some(items[2].clone()),
+            edges: (items.len() == 4).then(|| rlp_to_shorts(&items[3])),
+        })
+    }
+
     /// rskj `BlockHeaderExtensionV2.setBaseEvent`, which refuses an
     /// over-long value rather than truncating it.
     pub fn set_base_event(&mut self, value: Option<Vec<u8>>) -> Result<(), ExtensionError> {
@@ -326,7 +380,8 @@ impl BlockHeaderExtension {
             }
         }
         match self {
-            BlockHeaderExtension::V2 { base_event, .. } => {
+            BlockHeaderExtension::V2 { base_event, .. }
+            | BlockHeaderExtension::V3 { base_event, .. } => {
                 *base_event = value;
                 Ok(())
             }
@@ -513,13 +568,20 @@ mod tests {
 
     /// rskj `BlockHeaderExtensionTest.invalidDecode` -- an unknown version is
     /// refused rather than guessed at.
+    ///
+    /// The Java case uses version 3, which rskj does not define. This client
+    /// now does, so the case is carried at version 4, the lowest neither
+    /// defines. What rskj's choice of 3 was really asserting -- that a header
+    /// this client accepts is one rskj accepts -- is not a property of the
+    /// parser and is asserted where it lives, over the activation heights:
+    /// see `no_built_in_chain_ever_calls_for_version_three` in `config`.
     #[test]
     fn an_unknown_version_is_refused() {
         let body = encode_element(&v1(vec![0u8; 256], None).encoded());
-        let bad = encode_list(&[encode_byte(0x3), body]);
+        let bad = encode_list(&[encode_byte(0x4), body]);
         assert_eq!(
             BlockHeaderExtension::from_encoded(&bad),
-            Err(ExtensionError::UnknownVersion(0x3))
+            Err(ExtensionError::UnknownVersion(0x4))
         );
     }
 
@@ -614,5 +676,113 @@ mod tests {
         let empty = v1(vec![0u8; 256], Some(vec![]));
         assert_ne!(absent.encoded(), empty.encoded());
         assert_ne!(absent.hash(), empty.hash());
+    }
+
+    // ---- V3: the MMR root ---------------------------------------------------
+
+    const ROOT: B256 = B256::new([0x5au8; 32]);
+
+    fn v3(
+        logs_bloom: Vec<u8>,
+        edges: Option<Vec<i16>>,
+        base_event: Option<Vec<u8>>,
+        mmr_root: B256,
+    ) -> BlockHeaderExtension {
+        BlockHeaderExtension::V3 { logs_bloom, edges, base_event, mmr_root }
+    }
+
+    /// The field order the RSKIP states: `RLP(logsBloom, mmrRoot, baseEvent,
+    /// edges)`. Read back off the encoding by position rather than compared
+    /// against what the encoder produced, so the test fails if the order
+    /// changes even though both sides changed together.
+    #[test]
+    fn a_v3_body_carries_the_root_between_the_bloom_and_the_base_event() {
+        let b = bloom(&[9, 9]);
+        let e = v3(b.clone(), Some(EDGES.to_vec()), Some(vec![7, 7]), ROOT);
+        let items = decode_list_items(&e.encoded()).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0], b);
+        assert_eq!(items[1], ROOT.as_slice());
+        assert_eq!(items[2], vec![7, 7]);
+        assert_eq!(rlp_to_shorts(&items[3]), EDGES.to_vec());
+    }
+
+    /// The bloom is hashed into the commitment and the root is not: the root
+    /// is already a digest, so hashing it again would only add a preimage the
+    /// verifier would then have to be sent.
+    #[test]
+    fn the_commitment_hashes_the_bloom_and_carries_the_root_raw() {
+        let b = bloom(&[1]);
+        let e = v3(b.clone(), None, Some(vec![]), ROOT);
+        let items = decode_list_items(&e.encoded_for_hash()).unwrap();
+        assert_eq!(items[0], keccak256(&b).as_slice());
+        assert_eq!(items[1], ROOT.as_slice());
+    }
+
+    /// The root is bound by the commitment, which is the whole point of
+    /// putting it there.
+    #[test]
+    fn changing_the_root_changes_the_commitment() {
+        let b = bloom(&[2]);
+        let one = v3(b.clone(), None, Some(vec![]), ROOT);
+        let other = v3(b, None, Some(vec![]), B256::new([0x5bu8; 32]));
+        assert_ne!(one.hash(), other.hash());
+    }
+
+    #[test]
+    fn a_v3_body_survives_a_round_trip_with_and_without_edges() {
+        for edges in [None, Some(EDGES.to_vec())] {
+            let e = v3(bloom(&[3]), edges, Some(vec![4, 5]), ROOT);
+            let back = BlockHeaderExtension::from_encoded(&e.to_encoded()).unwrap();
+            assert_eq!(back, e);
+            assert_eq!(back.mmr_root(), Some(ROOT));
+            assert_eq!(back.version(), 0x3);
+        }
+    }
+
+    /// The versions without the field answer `None` rather than a zero root,
+    /// so "no commitment" and "a commitment of zero" stay distinguishable --
+    /// the activation block's root is 32 zero bytes.
+    #[test]
+    fn only_v3_has_a_root() {
+        assert_eq!(v1(bloom(&[]), None).mmr_root(), None);
+        assert_eq!(v2(bloom(&[]), None, None).mmr_root(), None);
+        assert_eq!(v3(bloom(&[]), None, None, B256::ZERO).mmr_root(), Some(B256::ZERO));
+    }
+
+    /// A root that is not 32 bytes is a body laid out for another version.
+    /// Reading it as a root would produce a commitment nothing reproduces.
+    #[test]
+    fn a_root_that_is_not_thirty_two_bytes_is_refused() {
+        let body = encode_list(&[
+            encode_element(&bloom(&[1])),
+            encode_element(&[0u8; 31]),
+            encode_element(&[]),
+        ]);
+        let encoded = encode_list(&[encode_byte(0x3), encode_element(&body)]);
+        assert_eq!(
+            BlockHeaderExtension::from_encoded(&encoded),
+            Err(ExtensionError::Malformed)
+        );
+    }
+
+    /// A V2 body offered as version 3 is one element short, and is refused
+    /// rather than read with the root taken from the base event's slot.
+    #[test]
+    fn a_v2_body_is_not_a_v3_body() {
+        let v2body = v2(bloom(&[1]), None, Some(vec![8])).encoded();
+        let encoded = encode_list(&[encode_byte(0x3), encode_element(&v2body)]);
+        assert_eq!(
+            BlockHeaderExtension::from_encoded(&encoded),
+            Err(ExtensionError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_header_slot_naming_version_three_parses() {
+        let e = v3(bloom(&[6]), None, Some(vec![]), ROOT);
+        let c = ExtensionCommitment::from_extension_data(&e.create_extension_data()).unwrap();
+        assert_eq!(c.version, 0x3);
+        assert!(c.matches(&e));
     }
 }

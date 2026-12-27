@@ -2918,6 +2918,14 @@ mod versioned_wire_header_tests {
                         edges: edges.clone(),
                         base_event: base_event.clone(),
                     },
+                    BlockHeaderExtension::V3 { base_event, mmr_root, .. } => {
+                        BlockHeaderExtension::V3 {
+                            logs_bloom: bloom,
+                            edges: edges.clone(),
+                            base_event: base_event.clone(),
+                            mmr_root: *mmr_root,
+                        }
+                    }
                 },
                 match &extension {
                     BlockHeaderExtension::V1 { logs_bloom, .. } => BlockHeaderExtension::V2 {
@@ -2929,6 +2937,14 @@ mod versioned_wire_header_tests {
                         logs_bloom: logs_bloom.clone(),
                         edges,
                     },
+                    // A V3 offered as the V2 it extends: same bloom, no root.
+                    BlockHeaderExtension::V3 { logs_bloom, base_event, .. } => {
+                        BlockHeaderExtension::V2 {
+                            logs_bloom: logs_bloom.clone(),
+                            edges,
+                            base_event: base_event.clone(),
+                        }
+                    }
                 },
             ];
             for other in &others {
@@ -3333,7 +3349,8 @@ mod versioned_wire_header_tests {
                         rskip351: from(version_fields.is_some()),
                         rskip144: from(has(|v| v.edges.is_some())),
                         rskip535: from(has(|v| v.base_event.is_some())),
-                        base_event_recovery_below: None,
+                        rskip_mmr: None,
+            base_event_recovery_below: None,
                         ..crate::config::ActivationHeights::testnet()
                     };
                     for mining in [true, false] {
@@ -3473,6 +3490,7 @@ mod versioned_wire_header_tests {
         use super::tests::{element, items_of, list_of};
         let with_535 = crate::config::ActivationHeights {
             rskip535: Some(0),
+            rskip_mmr: None,
             base_event_recovery_below: None,
             ..crate::config::ActivationHeights::testnet()
         };

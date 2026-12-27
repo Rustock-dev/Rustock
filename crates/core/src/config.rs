@@ -92,6 +92,11 @@ pub struct ActivationHeights {
     /// event (`BlockFactory.isInBaseEventRecoveryWindow`): on testnet alone,
     /// below `BASE_EVENT_RECOVERY_UPPER_BOUND`, #7,800,000. `None` elsewhere.
     pub base_event_recovery_below: Option<u64>,
+    /// Height at which the MMR block commitment activates, or `None` where it
+    /// never does -- which is every built-in chain today, the RSKIP being a
+    /// draft. With RSKIP351 it makes a header version 3, and it presumes
+    /// RSKIP535, whose base event version 3 carries unchanged.
+    pub rskip_mmr: Option<u64>,
 }
 
 /// Process-wide activation heights, consulted by block-hash computation
@@ -183,14 +188,20 @@ impl ActivationHeights {
     /// rskj `ActivationConfig.getHeaderVersion`: 2 with RSKIP535, 1 without
     /// it, and 0 before RSKIP351.
     pub fn header_version(&self, number: u64) -> u8 {
-        match (
-            self.rskip351_active(number),
-            Self::reached(self.rskip535, number),
-        ) {
-            (false, _) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
+        if !self.rskip351_active(number) {
+            return 0;
         }
+        // Ordered newest first: each version adds a field to the one below
+        // it, so the highest reached height names the layout. With
+        // `rskip_mmr` unset this answers exactly as the two-way match it
+        // replaces did.
+        if Self::reached(self.rskip_mmr, number) {
+            return 3;
+        }
+        if Self::reached(self.rskip535, number) {
+            return 2;
+        }
+        1
     }
 
     pub fn mainnet() -> Self {
@@ -214,6 +225,7 @@ impl ActivationHeights {
             rskip_umm: Some(2_392_700),
             // reference.conf: `rskip535 = -1`, which main.conf keeps.
             rskip535: None,
+            rskip_mmr: None,
             base_event_recovery_below: None,
         }
     }
@@ -242,6 +254,7 @@ impl ActivationHeights {
             // testnet.conf: `rskip535 = 7604200`, vetiver900's height.
             rskip535: Some(7_604_200),
             // BlockFactory.BASE_EVENT_RECOVERY_UPPER_BOUND, testnet's alone.
+            rskip_mmr: None,
             base_event_recovery_below: Some(7_800_000),
         }
     }
@@ -276,6 +289,7 @@ impl ActivationHeights {
             rskip_umm: Some(1),
             // regtest.conf: `rskip535 = 1`.
             rskip535: Some(1),
+            rskip_mmr: None,
             base_event_recovery_below: None,
         }
     }
@@ -1200,5 +1214,37 @@ mod tests {
         assert_eq!(config.known_genesis_hash(), Some(expected),
             "testnet genesis hash must match rskj GenesisHashesTest");
     }
-}
+    /// rskj defines header extension versions 1 and 2. This client also
+    /// defines 3, for the MMR commitment, and a header it accepted where rskj
+    /// did not would be the two on different chains.
+    ///
+    /// What keeps them together is not the parser but the activation: with
+    /// `rskip_mmr` unset no height calls for version 3, and `HeaderVersionRule`
+    /// refuses a header whose version is not the one its height calls for. So
+    /// this asserts over the built-in chains what the parser no longer can.
+    #[test]
+    fn no_built_in_chain_ever_calls_for_version_three() {
+        for (name, h) in [
+            ("mainnet", ActivationHeights::mainnet()),
+            ("testnet", ActivationHeights::testnet()),
+            ("regtest", ActivationHeights::regtest()),
+        ] {
+            assert_eq!(h.rskip_mmr, None, "{name} has an MMR activation height");
+            for number in [1u64, 100, 10_000, 1_000_000, 7_604_200, 9_999_999, u64::MAX] {
+                assert_ne!(h.header_version(number), 3, "{name} #{number}");
+            }
+        }
+    }
 
+    /// Setting the height is the only thing that changes the answer, and it
+    /// changes it from exactly the activation block.
+    #[test]
+    fn an_mmr_height_makes_the_header_version_three_from_that_block() {
+        let mut h = ActivationHeights::regtest();
+        h.rskip_mmr = Some(500);
+        assert_eq!(h.header_version(499), 2);
+        assert_eq!(h.header_version(500), 3);
+        assert_eq!(h.header_version(501), 3);
+    }
+
+}

@@ -43,7 +43,8 @@ pub(super) fn heights(turn_on: impl FnOnce(&mut ActivationHeights)) -> Activatio
         rskip290: None,
         rskip_umm: None,
         rskip535: None,
-        base_event_recovery_below: None,
+        rskip_mmr: None,
+            base_event_recovery_below: None,
     };
     turn_on(&mut heights);
     heights

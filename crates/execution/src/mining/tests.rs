@@ -59,6 +59,7 @@ fn test_chain_config() -> Arc<ChainConfig> {
             rskip290: None,
             rskip_umm: None,
             rskip535: None,
+            rskip_mmr: None,
             base_event_recovery_below: None,
         },
         genesis_spec: None,
