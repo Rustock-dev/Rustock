@@ -1428,14 +1428,14 @@ impl Header {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloy_primitives::{address, b256, hex, keccak256, Address, Bytes, B256, U256};
     use alloy_rlp::{Decodable, Encodable};
 
     /// A mainnet header from below RSKIPUMM, as the heights `Header::decode`
     /// reads under say it is: no UMM root.
-    pub(super) fn standard_test_header() -> Header {
+    pub(crate) fn standard_test_header() -> Header {
         Header {
             parent_hash: B256::repeat_byte(0x11),
             ommers_hash: B256::repeat_byte(0x22),

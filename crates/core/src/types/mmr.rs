@@ -63,7 +63,7 @@
 //! sits in the header, and the header's hash is the leaf.
 
 use alloy_primitives::{keccak256, B256, U256};
-use alloy_rlp::{Encodable, Header as RlpHeader};
+use alloy_rlp::{Decodable, Encodable, Header as RlpHeader};
 
 /// Domain separation for every hash this module computes.
 ///
@@ -121,6 +121,41 @@ pub struct MmrNode {
 }
 
 impl MmrNode {
+    /// The leaf for a block, as the RSKIP defines it.
+    ///
+    /// `work` is the block's contribution to total difficulty -- its own
+    /// difficulty plus that of every uncle it credits -- and `uncle_count` is
+    /// how many it credits. Both are given rather than derived here. Crediting
+    /// an uncle needs the ancestry and rskj's whole uncle rule, which live
+    /// above this crate, and a second computation of the quantity rskj adds to
+    /// the parent's total is a second thing to diverge from it.
+    ///
+    /// `child_difficulty` is the difficulty of the block that follows this
+    /// one. It cannot come from `header`: Rootstock's adjustment reads the
+    /// child's own timestamp. The caller always holds it, because the leaf for
+    /// `B_{n-1}` is appended while `B_n` is built and `B_n.difficulty` is the
+    /// value. That same ordering is what leaves the last leaf of `B_n`'s
+    /// accumulator carrying `B_n.parentHash`.
+    pub fn for_block(
+        hash: B256,
+        header: &crate::types::header::Header,
+        work: U256,
+        uncle_count: u64,
+        child_difficulty: U256,
+    ) -> Self {
+        MmrNode {
+            commitment: hash,
+            start_height: header.number,
+            end_height: header.number,
+            earliest_timestamp: header.timestamp,
+            latest_timestamp: header.timestamp,
+            work,
+            difficulty_start: header.difficulty,
+            difficulty_next: child_difficulty,
+            uncle_count,
+        }
+    }
+
     /// Number of blocks this subtree covers.
     pub fn leaves(&self) -> u64 {
         self.end_height - self.start_height + 1
@@ -164,6 +199,61 @@ impl MmrNode {
             out.extend_from_slice(&i);
         }
         out
+    }
+
+    /// Reads back what [`Self::encode`] wrote.
+    ///
+    /// This is the inverse of the consensus encoding rather than a second
+    /// serialisation of its own, so a node checkpointing its accumulator
+    /// cannot drift from the bytes a digest is taken over.
+    pub fn decode(bytes: &[u8]) -> Result<MmrNode, alloy_rlp::Error> {
+        let mut buf = bytes;
+        let node = MmrNode::decode_from(&mut buf)?;
+        if !buf.is_empty() {
+            return Err(alloy_rlp::Error::ListLengthMismatch {
+                expected: 9,
+                got: 10,
+            });
+        }
+        Ok(node)
+    }
+
+    /// One node off the front of `buf`, leaving the cursor on what follows.
+    ///
+    /// Separate from [`Self::decode`] because a node inside a list is
+    /// followed by its siblings, and reading the width back out of a
+    /// re-encoding to step past it is both slower and a second place for the
+    /// two directions to disagree.
+    fn decode_from(buf: &mut &[u8]) -> Result<MmrNode, alloy_rlp::Error> {
+        let payload = RlpHeader::decode(buf)?;
+        if !payload.list {
+            return Err(alloy_rlp::Error::UnexpectedString);
+        }
+        if payload.payload_length > buf.len() {
+            return Err(alloy_rlp::Error::InputTooShort);
+        }
+        // Bound the field reads to this item, so a short list cannot eat into
+        // the next one and still parse.
+        let (mut body, rest) = buf.split_at(payload.payload_length);
+        let node = MmrNode {
+            commitment: B256::decode(&mut body)?,
+            start_height: u64::decode(&mut body)?,
+            end_height: u64::decode(&mut body)?,
+            earliest_timestamp: u64::decode(&mut body)?,
+            latest_timestamp: u64::decode(&mut body)?,
+            work: U256::decode(&mut body)?,
+            difficulty_start: U256::decode(&mut body)?,
+            difficulty_next: U256::decode(&mut body)?,
+            uncle_count: u64::decode(&mut body)?,
+        };
+        if !body.is_empty() {
+            return Err(alloy_rlp::Error::ListLengthMismatch {
+                expected: 9,
+                got: 10,
+            });
+        }
+        *buf = rest;
+        Ok(node)
     }
 
     /// This node's digest, as its parent refers to it.
@@ -250,6 +340,8 @@ pub enum MmrError {
     OutOfOrder { expected: u64, got: u64 },
     #[error("a subtree claims an aggregate no legal chain could produce: {0}")]
     Infeasible(String),
+    #[error("the checkpointed peaks are not a legal accumulator")]
+    MalformedCheckpoint,
 }
 
 /// Which side of a join a sibling sits on.
@@ -368,6 +460,65 @@ impl Mmr {
     ///
     /// The result is the whole root *node*, not just a digest, because its
     /// `work` is the number a light client came for.
+    /// The accumulator's whole state, as a checkpoint holds it.
+    ///
+    /// An MMR over millions of leaves has at most 64 peaks, so this is a few
+    /// kilobytes whatever the chain's height. That is what makes a checkpoint
+    /// cheap enough to write often, and a reorg cheap to answer: a node
+    /// rebuilds forward from the nearest checkpoint rather than keeping the
+    /// tree.
+    pub fn encode_peaks(&self) -> Vec<u8> {
+        let items: Vec<Vec<u8>> = self.peaks.iter().map(|p| p.encode()).collect();
+        let payload_length = items.iter().map(|i| i.len()).sum();
+        let mut out = Vec::new();
+        RlpHeader { list: true, payload_length }.encode(&mut out);
+        for i in items {
+            out.extend_from_slice(&i);
+        }
+        out
+    }
+
+    /// Reads back what [`Self::encode_peaks`] wrote, refusing a peak list that
+    /// is not a legal accumulator.
+    ///
+    /// The check is the point. A checkpoint comes off disk, and peaks that do
+    /// not descend in size or do not meet end to end describe no MMR at all;
+    /// appending to them would produce roots that verify against nothing.
+    pub fn decode_peaks(bytes: &[u8]) -> Result<Mmr, MmrError> {
+        let mut buf = bytes;
+        let payload = RlpHeader::decode(&mut buf).map_err(|_| MmrError::MalformedCheckpoint)?;
+        if !payload.list {
+            return Err(MmrError::MalformedCheckpoint);
+        }
+        if payload.payload_length != buf.len() {
+            return Err(MmrError::MalformedCheckpoint);
+        }
+        let mut peaks = Vec::new();
+        while !buf.is_empty() {
+            peaks.push(MmrNode::decode_from(&mut buf).map_err(|_| MmrError::MalformedCheckpoint)?);
+        }
+        Mmr::from_checked_peaks(peaks)
+    }
+
+    /// `from_peaks` with the shape invariant enforced.
+    fn from_checked_peaks(peaks: Vec<MmrNode>) -> Result<Mmr, MmrError> {
+        for pair in peaks.windows(2) {
+            let (left, right) = (&pair[0], &pair[1]);
+            if left.end_height + 1 != right.start_height {
+                return Err(MmrError::NotAdjacent {
+                    left_end: left.end_height,
+                    right_start: right.start_height,
+                });
+            }
+            // Peaks run left to right in strictly decreasing size: two of the
+            // same size would have been joined when the second was appended.
+            if left.leaves() <= right.leaves() {
+                return Err(MmrError::MalformedCheckpoint);
+            }
+        }
+        Ok(Mmr::from_peaks(peaks))
+    }
+
     pub fn root(&self) -> Option<MmrNode> {
         let mut iter = self.peaks.iter().rev();
         let mut acc = iter.next()?.clone();
@@ -616,6 +767,193 @@ mod tests {
             difficulty_next: own,
             uncle_count: uncles,
         }
+    }
+
+    /// RSKIP test case 9, ordering: the last leaf of `B_n`'s accumulator has
+    /// `commitment == B_n.parentHash`.
+    ///
+    /// The property is what stops an accumulator being one block out of step,
+    /// which no shape or membership test would catch -- every proof would
+    /// still verify, against the wrong chain position.
+    #[test]
+    fn the_last_leaf_of_a_blocks_accumulator_is_its_parent() {
+        use crate::types::header::{tests::standard_test_header, Header};
+
+        // Three blocks, each naming the one before it.
+        let mut headers: Vec<Header> = Vec::new();
+        for number in 1u64..=3 {
+            let parent_hash = headers.last().map(|h: &Header| h.hash()).unwrap_or_default();
+            let mut h = standard_test_header();
+            h.number = number;
+            h.timestamp = 1_600_000_000 + number * 30;
+            h.difficulty = U256::from(1000 + number);
+            h.parent_hash = parent_hash;
+            headers.push(h);
+        }
+
+        // B_3's accumulator covers B_1 and B_2: a block cannot commit to
+        // itself, because its own hash is the leaf.
+        let mut mmr = Mmr::new();
+        for (i, h) in headers.iter().take(2).enumerate() {
+            let child_difficulty = headers[i + 1].difficulty;
+            mmr.append(MmrNode::for_block(
+                h.hash(),
+                h,
+                h.difficulty,
+                0,
+                child_difficulty,
+            ))
+            .unwrap();
+        }
+
+        let last = MmrNode::for_block(
+            headers[1].hash(),
+            &headers[1],
+            headers[1].difficulty,
+            0,
+            headers[2].difficulty,
+        );
+        assert_eq!(last.commitment, headers[2].parent_hash);
+        assert_eq!(mmr.leaves(), 2);
+        assert_eq!(mmr.root().unwrap().end_height, headers[2].number - 1);
+    }
+
+    /// The leaf takes the contribution it is given rather than recomputing it,
+    /// so a block crediting uncles weighs more than its own difficulty.
+    #[test]
+    fn a_leaf_carries_the_contribution_it_is_given() {
+        use crate::types::header::tests::standard_test_header;
+        let mut h = standard_test_header();
+        h.number = 7;
+        h.timestamp = 1_600_000_210;
+        h.difficulty = U256::from(1000);
+        let node = MmrNode::for_block(h.hash(), &h, U256::from(2500), 2, U256::from(1100));
+        assert!(node.is_leaf());
+        assert_eq!(node.start_height, 7);
+        assert_eq!(node.end_height, 7);
+        assert_eq!(node.work, U256::from(2500));
+        assert_eq!(node.difficulty_start, U256::from(1000));
+        assert_eq!(node.difficulty_next, U256::from(1100));
+        assert_eq!(node.uncle_count, 2);
+        assert_eq!(node.earliest_timestamp, node.latest_timestamp);
+    }
+
+    #[test]
+    fn a_node_survives_a_round_trip_through_its_consensus_encoding() {
+        for node in chain(5) {
+            assert_eq!(MmrNode::decode(&node.encode()).unwrap(), node);
+        }
+        // An internal node too, whose fields are aggregates rather than a
+        // single block's.
+        let joined = MmrNode::join(&leaf(0, 1000, 0), &leaf(1, 1000, 2)).unwrap();
+        assert_eq!(MmrNode::decode(&joined.encode()).unwrap(), joined);
+    }
+
+    #[test]
+    fn a_node_encoding_with_a_tenth_field_is_refused() {
+        let node = leaf(0, 1000, 0);
+        let mut bytes = node.encode();
+        bytes.push(0x80);
+        bytes[0] += 1; // widen the list header to cover the extra item
+        assert!(MmrNode::decode(&bytes).is_err());
+    }
+
+    /// A checkpoint restores the accumulator exactly, at every peak shape.
+    ///
+    /// The sweep runs over leaf counts 0 to 40 because the peak set changes
+    /// shape with the binary expansion of the count, and a codec that happens
+    /// to work at a power of two can still be wrong at 11.
+    #[test]
+    fn a_checkpoint_restores_the_accumulator_at_every_shape() {
+        for n in 0..=40u64 {
+            let mut mmr = Mmr::new();
+            for leaf in chain(n) {
+                mmr.append(leaf).unwrap();
+            }
+            let restored = Mmr::decode_peaks(&mmr.encode_peaks()).unwrap();
+            assert_eq!(restored.peaks(), mmr.peaks(), "peaks differ at {n} leaves");
+            assert_eq!(restored.leaves(), n);
+            assert_eq!(restored.root(), mmr.root());
+        }
+    }
+
+    /// Rebuilding forward from a checkpoint reaches the same root as never
+    /// having stopped. This is what a node does after a reorg, and what lets
+    /// it hold peaks rather than the tree.
+    #[test]
+    fn rebuilding_from_a_checkpoint_reaches_the_same_root() {
+        let leaves = chain(100);
+        let mut straight = Mmr::new();
+        for leaf in leaves.iter().cloned() {
+            straight.append(leaf).unwrap();
+        }
+
+        for checkpoint_at in [0usize, 1, 37, 64, 99] {
+            let mut mmr = Mmr::new();
+            for leaf in leaves.iter().take(checkpoint_at).cloned() {
+                mmr.append(leaf).unwrap();
+            }
+            let mut resumed = Mmr::decode_peaks(&mmr.encode_peaks()).unwrap();
+            for leaf in leaves.iter().skip(checkpoint_at).cloned() {
+                resumed.append(leaf).unwrap();
+            }
+            assert_eq!(
+                resumed.root_commitment(),
+                straight.root_commitment(),
+                "resuming at {checkpoint_at} diverged"
+            );
+        }
+    }
+
+    /// A checkpoint comes off disk, so decoding enforces the shape rather
+    /// than trusting it. Peaks that do not meet end to end, or that do not
+    /// descend in size, describe no MMR; appending to either would produce
+    /// roots that verify against nothing.
+    #[test]
+    fn peaks_that_are_not_an_accumulator_are_refused() {
+        let encode = |peaks: &[MmrNode]| {
+            let items: Vec<Vec<u8>> = peaks.iter().map(|p| p.encode()).collect();
+            let payload_length = items.iter().map(|i| i.len()).sum();
+            let mut out = Vec::new();
+            RlpHeader { list: true, payload_length }.encode(&mut out);
+            for i in items {
+                out.extend_from_slice(&i);
+            }
+            out
+        };
+
+        // A gap: the second peak starts two past where the first ends.
+        let gapped = vec![
+            MmrNode::join(&leaf(0, 1000, 0), &leaf(1, 1000, 1)).unwrap(),
+            leaf(3, 1000, 0),
+        ];
+        assert!(matches!(
+            Mmr::decode_peaks(&encode(&gapped)),
+            Err(MmrError::NotAdjacent { .. })
+        ));
+
+        // Ascending sizes: two adjacent peaks of one leaf each would have
+        // been joined, and a small peak before a large one never occurs.
+        let ascending = vec![
+            leaf(0, 1000, 0),
+            MmrNode::join(&leaf(1, 1000, 1), &leaf(2, 1000, 2)).unwrap(),
+        ];
+        assert!(matches!(
+            Mmr::decode_peaks(&encode(&ascending)),
+            Err(MmrError::MalformedCheckpoint)
+        ));
+
+        // Equal sizes, for the same reason.
+        let equal = vec![leaf(0, 1000, 0), leaf(1, 1000, 1)];
+        assert!(matches!(
+            Mmr::decode_peaks(&encode(&equal)),
+            Err(MmrError::MalformedCheckpoint)
+        ));
+
+        // Not a list, and truncated bytes.
+        assert!(Mmr::decode_peaks(&[0x80]).is_err());
+        let good = encode(&[leaf(0, 1000, 0)]);
+        assert!(Mmr::decode_peaks(&good[..good.len() - 1]).is_err());
     }
 
     fn chain(n: u64) -> Vec<MmrNode> {

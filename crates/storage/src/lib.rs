@@ -28,6 +28,7 @@ pub use epoch_backend::TrieEngine;
 
 use rocksdb::{DB, Options, ColumnFamilyDescriptor, WriteBatch};
 use rustock_core::config::ActivationHeights;
+use rustock_core::types::mmr::Mmr;
 use rustock_core::{Block, Header, Receipt, Transaction};
 use rustock_core::selection_rule::{should_we_add_this_block, Contender};
 use alloy_primitives::{B256, U256};
@@ -141,6 +142,28 @@ const KEY_EXEC_HEAD: &[u8] = b"exec_head";
 /// store; losing that to a restart would mean it effectively never finishes on
 /// a node that restarts daily.
 const KEY_INDEX_CURSOR: &[u8] = b"canonical_index_cursor";
+
+/// `mmrpk || number (8 BE) || hash (32)`: an MMR checkpoint's key.
+///
+/// The height leads the hash so that checkpoints sort by height, which is
+/// what both operations on them need. Finding the newest checkpoint at or
+/// below a height is a backwards seek, and dropping checkpoints below a
+/// burial depth is one range delete.
+///
+/// Keying by hash as well as height is what makes a reorg cheap. A checkpoint
+/// belongs to the branch whose block it was taken at, so a reorg does not
+/// invalidate anything: the abandoned branch's checkpoints merely stop being
+/// reachable, and the new branch's nearest one is found by walking back along
+/// its own ancestry.
+fn mmr_checkpoint_key(number: u64, hash: B256) -> [u8; 45] {
+    let mut key = [0u8; 45];
+    key[..5].copy_from_slice(MMR_CHECKPOINT_PREFIX);
+    key[5..13].copy_from_slice(&number.to_be_bytes());
+    key[13..].copy_from_slice(hash.as_slice());
+    key
+}
+
+const MMR_CHECKPOINT_PREFIX: &[u8; 5] = b"mmrpk";
 
 /// `number (8 BE) || hash (32)`: sorts by height, then groups every block at
 /// that height together, so "all blocks at N" is a prefix scan.
@@ -888,6 +911,92 @@ impl BlockStore {
         Ok(bytes.filter(|b| b.len() == 64).map(|b| {
             (B256::from_slice(&b[..32]), B256::from_slice(&b[32..]))
         }))
+    }
+
+    // --- MMR checkpoints (RSKIP block commitment) ---
+
+    /// Records the MMR accumulator as it stands after executing a block.
+    ///
+    /// What is stored is the peak set, not the tree. An accumulator over
+    /// millions of blocks has at most 64 peaks, so a checkpoint is a few
+    /// kilobytes at any height, and a node rebuilds forward from one rather
+    /// than keeping the leaves.
+    pub fn set_mmr_checkpoint(&self, number: u64, hash: B256, mmr: &Mmr) -> Result<()> {
+        self.db
+            .put(mmr_checkpoint_key(number, hash), mmr.encode_peaks())
+            .context("Failed to write MMR checkpoint")
+    }
+
+    /// The checkpoint taken at exactly this block, if one was.
+    pub fn mmr_checkpoint(&self, number: u64, hash: B256) -> Result<Option<Mmr>> {
+        let bytes = self
+            .db
+            .get(mmr_checkpoint_key(number, hash))
+            .context("Failed to read MMR checkpoint")?;
+        match bytes {
+            None => Ok(None),
+            Some(b) => Mmr::decode_peaks(&b)
+                .map(Some)
+                .with_context(|| format!("MMR checkpoint at #{number} {hash} is corrupt")),
+        }
+    }
+
+    /// The newest checkpoint on `hash`'s own ancestry, at or below its block,
+    /// together with the block it was taken at.
+    ///
+    /// The walk is along the ancestry rather than the canonical index because
+    /// this is what a reorg calls: the branch being adopted is not canonical
+    /// yet, and a checkpoint from the branch being abandoned would rebuild
+    /// the wrong accumulator. `limit` bounds how far back to look, so a node
+    /// whose checkpoints were pruned away fails rather than walking to
+    /// genesis.
+    pub fn nearest_mmr_checkpoint(
+        &self,
+        number: u64,
+        hash: B256,
+        limit: u64,
+    ) -> Result<Option<(u64, B256, Mmr)>> {
+        let (mut n, mut h) = (number, hash);
+        for _ in 0..=limit {
+            if let Some(mmr) = self.mmr_checkpoint(n, h)? {
+                return Ok(Some((n, h, mmr)));
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            let Some(header) = self.header(h)? else {
+                return Ok(None);
+            };
+            h = header.parent_hash;
+            n -= 1;
+        }
+        Ok(None)
+    }
+
+    /// Drops every checkpoint below `number`.
+    ///
+    /// Checkpoints below the deepest reorg a node will accept can never be
+    /// rebuilt from, so keeping them only grows the store.
+    pub fn prune_mmr_checkpoints(&self, number: u64) -> Result<usize> {
+        let start = mmr_checkpoint_key(0, B256::ZERO);
+        let end = mmr_checkpoint_key(number, B256::ZERO);
+        let mut batch = WriteBatch::default();
+        let mut dropped = 0usize;
+        let iter = self
+            .db
+            .iterator(rocksdb::IteratorMode::From(&start, rocksdb::Direction::Forward));
+        for item in iter {
+            let (key, _) = item.context("Failed to scan MMR checkpoints")?;
+            if !key.starts_with(MMR_CHECKPOINT_PREFIX) || key.as_ref() >= end.as_slice() {
+                break;
+            }
+            batch.delete(&key);
+            dropped += 1;
+        }
+        if dropped > 0 {
+            self.db.write(batch).context("Failed to prune MMR checkpoints")?;
+        }
+        Ok(dropped)
     }
 
     // --- Batch / High Level Operations ---
@@ -4514,6 +4623,166 @@ mod total_difficulty_tests {
 
         let err = store.recompute_total_difficulty(0, 3, 0, |_, _, _| {}).unwrap_err();
         assert!(err.to_string().contains("#2"), "names the block: {err}");
+    }
+}
+
+#[cfg(test)]
+mod mmr_checkpoint_tests {
+    use super::tests::make_chain_header;
+    use super::*;
+    use rustock_core::types::mmr::MmrNode;
+    use tempfile::tempdir;
+
+    fn leaf(h: u64) -> MmrNode {
+        MmrNode {
+            commitment: B256::repeat_byte((h % 251) as u8 + 1),
+            start_height: h,
+            end_height: h,
+            earliest_timestamp: 1_600_000_000 + h,
+            latest_timestamp: 1_600_000_000 + h,
+            work: U256::from(1000u64),
+            difficulty_start: U256::from(1000u64),
+            difficulty_next: U256::from(1000u64),
+            uncle_count: 0,
+        }
+    }
+
+    fn accumulator(leaves: u64) -> Mmr {
+        let mut mmr = Mmr::new();
+        for h in 0..leaves {
+            mmr.append(leaf(h)).unwrap();
+        }
+        mmr
+    }
+
+    #[test]
+    fn a_checkpoint_comes_back_as_the_accumulator_that_was_written() {
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+        let hash = B256::repeat_byte(0xaa);
+
+        assert!(store.mmr_checkpoint(500, hash).unwrap().is_none());
+
+        let mmr = accumulator(37);
+        store.set_mmr_checkpoint(500, hash, &mmr).unwrap();
+
+        let back = store.mmr_checkpoint(500, hash).unwrap().unwrap();
+        assert_eq!(back.peaks(), mmr.peaks());
+        assert_eq!(back.leaves(), 37);
+        assert_eq!(back.root_commitment(), mmr.root_commitment());
+
+        // The key carries both height and hash, so neither alone finds it.
+        assert!(store.mmr_checkpoint(501, hash).unwrap().is_none());
+        assert!(store
+            .mmr_checkpoint(500, B256::repeat_byte(0xbb))
+            .unwrap()
+            .is_none());
+    }
+
+    /// A reorg must rebuild from its own branch. Two branches share an
+    /// ancestor and each carries a checkpoint of a different size; a walk
+    /// from one branch's tip must never return the other's, which would
+    /// rebuild an accumulator over blocks that are no longer in the chain.
+    #[test]
+    fn the_walk_stays_on_the_branch_it_started_from() {
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+
+        // #0 and #1 are common; #2 and #3 fork into two branches.
+        let mut common = Vec::new();
+        let mut parent = B256::ZERO;
+        for n in 0..2u64 {
+            let h = make_chain_header(n, parent, 100, 0x01);
+            let hash = h.hash();
+            store.put_header_with_hash(hash, &h).unwrap();
+            parent = hash;
+            common.push((n, hash));
+        }
+        let fork_point = parent;
+
+        let mut tips = Vec::new();
+        for (tag, leaves) in [(0x10u8, 9u64), (0x20u8, 21u64)] {
+            let mut parent = fork_point;
+            let mut branch = Vec::new();
+            for n in 2..4u64 {
+                let h = make_chain_header(n, parent, 100, tag);
+                let hash = h.hash();
+                store.put_header_with_hash(hash, &h).unwrap();
+                parent = hash;
+                branch.push((n, hash));
+            }
+            // One checkpoint per branch, at its #2.
+            store
+                .set_mmr_checkpoint(branch[0].0, branch[0].1, &accumulator(leaves))
+                .unwrap();
+            tips.push((branch[1], leaves));
+        }
+
+        for ((n, tip), leaves) in tips {
+            let (at, _, mmr) = store.nearest_mmr_checkpoint(n, tip, 16).unwrap().unwrap();
+            assert_eq!(at, 2);
+            assert_eq!(
+                mmr.leaves(),
+                leaves,
+                "the walk from #{n} picked up the other branch's checkpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn a_walk_past_its_limit_finds_nothing() {
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+        let mut parent = B256::ZERO;
+        let mut chain = Vec::new();
+        for n in 0..10u64 {
+            let h = make_chain_header(n, parent, 100, 0x01);
+            let hash = h.hash();
+            store.put_header_with_hash(hash, &h).unwrap();
+            parent = hash;
+            chain.push((n, hash));
+        }
+        store.set_mmr_checkpoint(0, chain[0].1, &accumulator(3)).unwrap();
+
+        let (n, hash) = chain[9];
+        assert!(store.nearest_mmr_checkpoint(n, hash, 4).unwrap().is_none());
+        let found = store.nearest_mmr_checkpoint(n, hash, 9).unwrap().unwrap();
+        assert_eq!(found.0, 0);
+        assert_eq!(found.2.leaves(), 3);
+    }
+
+    #[test]
+    fn pruning_drops_what_is_below_the_height_and_nothing_else() {
+        let dir = tempdir().unwrap();
+        let store = BlockStore::open(dir.path()).unwrap();
+
+        // A neighbouring key that must survive: the prefix scan has to stop
+        // at the end of its own range rather than running into the rest of
+        // the default column family.
+        store.set_head(B256::repeat_byte(0x77)).unwrap();
+
+        for n in 0..20u64 {
+            let hash = B256::repeat_byte(n as u8 + 1);
+            store.set_mmr_checkpoint(n, hash, &accumulator(n)).unwrap();
+        }
+
+        assert_eq!(store.prune_mmr_checkpoints(12).unwrap(), 12);
+        for n in 0..12u64 {
+            assert!(store
+                .mmr_checkpoint(n, B256::repeat_byte(n as u8 + 1))
+                .unwrap()
+                .is_none());
+        }
+        for n in 12..20u64 {
+            assert!(store
+                .mmr_checkpoint(n, B256::repeat_byte(n as u8 + 1))
+                .unwrap()
+                .is_some());
+        }
+        assert_eq!(store.head().unwrap(), Some(B256::repeat_byte(0x77)));
+
+        // Pruning again drops nothing.
+        assert_eq!(store.prune_mmr_checkpoints(12).unwrap(), 0);
     }
 }
 
