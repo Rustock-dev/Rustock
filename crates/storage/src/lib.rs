@@ -915,7 +915,10 @@ impl BlockStore {
 
     // --- MMR checkpoints (RSKIP block commitment) ---
 
-    /// Records the MMR accumulator as it stands after executing a block.
+    /// Records the MMR accumulator that the block at `(number, hash)`
+    /// commits to: its leaves are the blocks at `A ..= number-1`, where `A`
+    /// is the activation height. That is the form a header is validated
+    /// against, so storing any other would mean converting on every read.
     ///
     /// What is stored is the peak set, not the tree. An accumulator over
     /// millions of blocks has at most 64 peaks, so a checkpoint is a few

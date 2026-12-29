@@ -178,6 +178,32 @@ impl crate::rollback::ChainView for StoreView<'_> {
     }
 }
 
+impl crate::mmr_resume::CheckpointView for StoreView<'_> {
+    /// A corrupt checkpoint reads as an absent one, which is the right
+    /// answer rather than a lenient one: the walk then carries on down the
+    /// same branch to an older checkpoint, or to the activation block, and
+    /// rebuilds further. Failing the resume instead would stop a node that
+    /// has everything it needs to recover.
+    fn mmr_checkpoint(
+        &self,
+        at: rustock_storage::BlockRef,
+    ) -> Option<rustock_core::types::mmr::Mmr> {
+        match self.store.mmr_checkpoint(at.number, at.hash) {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(
+                    target: "rustock::sync",
+                    "the MMR checkpoint at #{} ({:?}) could not be read, \
+                     rebuilding from an older one: {e}",
+                    at.number,
+                    at.hash
+                );
+                None
+            }
+        }
+    }
+}
+
 pub(crate) fn canonical_top_held(store: &BlockStore, from: u64) -> Option<B256> {
     const MAX_WALK_UP: u64 = 4_096;
 

@@ -19,6 +19,7 @@ pub mod gas_price;
 pub mod invariant;
 pub mod proof_client;
 pub mod quota;
+pub mod mmr_resume;
 pub mod rollback;
 pub mod snap;
 pub mod tx_relay;
