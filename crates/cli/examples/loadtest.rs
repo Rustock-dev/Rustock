@@ -868,7 +868,8 @@ fn bench_header(number: u64, parent_hash: B256, state_root: B256, edges: Vec<i16
                 version: 1,
                 edges: Some(edges),
                 base_event: None,
-            }
+            mmr_root: None,
+                }
         }),
         difficulty: U256::from(1),
         number,

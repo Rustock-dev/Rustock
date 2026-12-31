@@ -92,7 +92,8 @@ fn block(number: u64, transactions: Vec<Transaction>, edges: Option<Vec<i16>>) -
         version: 1,
         edges: Some(edges),
         base_event: None,
-    });
+    mmr_root: None,
+        });
     Block {
         header,
         transactions,

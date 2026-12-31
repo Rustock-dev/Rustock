@@ -386,7 +386,8 @@ impl BlockTemplateBuilder {
                 version,
                 edges,
                 base_event: None,
-            });
+            mmr_root: None,
+                });
         }
 
         let block = Block { header: header.clone(), transactions, ommers };

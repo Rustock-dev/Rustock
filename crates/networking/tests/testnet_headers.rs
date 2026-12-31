@@ -127,8 +127,9 @@ fn headers_with_uncles_carry_each_header_as_held() {
     let v0 = Header {
         version_fields: Some(HeaderVersionFields {
             version: 0,
+            mmr_root: None,
             ..full.version_fields.clone().expect("a versioned header")
-        }),
+            }),
         ..uncached(&full)
     };
     let entries: Vec<HeaderWithUncles> = [full, peers, v0]

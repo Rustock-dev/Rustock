@@ -87,7 +87,8 @@ fn a_built_header_carries_the_fields_its_rules_give_it() {
                 version,
                 edges: Some(Vec::new()),
                 base_event: (version == 2).then(Bytes::new),
-            });
+            mmr_root: None,
+                });
         }
         let header = header.with_activations(&heights);
         let case = format!("{compliant} {rskip92_encoding} {rskip351} {rskip535}");

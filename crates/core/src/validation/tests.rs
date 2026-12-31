@@ -1665,7 +1665,8 @@ fn stamp_version(header: &mut Header, config: &crate::config::ChainConfig) {
             version,
             edges: config.activation_heights.edges_active(header.number).then(Vec::new),
             base_event: None,
-        }
+        mmr_root: None,
+            }
     });
 }
 
@@ -1954,7 +1955,8 @@ fn a_header_version_the_height_does_not_call_for_is_refused() {
             version,
             edges: None,
             base_event: None,
-        });
+        mmr_root: None,
+            });
         h
     };
 

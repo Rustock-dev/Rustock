@@ -90,6 +90,11 @@ pub struct HeaderVersionFields {
     /// header has no field for it. Always `None` on version 1, which ignores
     /// one it reads.
     pub base_event: Option<Bytes>,
+    /// RSKIP-MMR root, on version 3 and no other. `Some` exactly where
+    /// `version == 3`: the commitment is what makes a header version 3, so a
+    /// version-3 header without one is not a header this node can check, and
+    /// a root on any other version is a field that version does not have.
+    pub mmr_root: Option<B256>,
 }
 
 /// Which of rskj's encodings of a header is being read.
@@ -659,6 +664,25 @@ impl Header {
                 edges: v.edges.clone(),
                 base_event: Some(v.base_event.as_ref().map(|b| b.to_vec()).unwrap_or_default()),
             }),
+            // A version-3 header without a root is not one: the commitment is
+            // what the version names. `None` rather than a zero root, so a
+            // header that lost it reads as having no extension instead of as
+            // committing to an empty accumulator.
+            3 => Some(BlockHeaderExtension::V3 {
+                logs_bloom: bloom,
+                edges: v.edges.clone(),
+                base_event: Some(v.base_event.as_ref().map(|b| b.to_vec()).unwrap_or_default()),
+                mmr_root: v.mmr_root?,
+            }),
+            // A tagged body carries only the fields it has, so an absent
+            // base event stays absent rather than becoming an empty one:
+            // with ids there is no position to hold open.
+            4 => Some(BlockHeaderExtension::V4 {
+                logs_bloom: bloom,
+                edges: v.edges.clone(),
+                base_event: v.base_event.as_ref().map(|b| b.to_vec()),
+                mmr_root: v.mmr_root,
+            }),
             _ => None,
         }
     }
@@ -701,6 +725,7 @@ impl Header {
                 version: extension.version(),
                 edges: extension.edges().map(<[i16]>::to_vec),
                 base_event: extension.base_event().map(Bytes::copy_from_slice),
+                mmr_root: extension.mmr_root(),
             }),
             ..self.clone()
         })
@@ -1067,17 +1092,20 @@ impl Header {
                         version,
                         edges,
                         base_event: None,
-                    },
+                    mmr_root: None,
+                        },
                     2 => HeaderVersionFields {
                         version,
                         edges,
                         base_event,
-                    },
+                    mmr_root: None,
+                        },
                     _ => HeaderVersionFields {
                         version: 0,
                         edges,
                         base_event,
-                    },
+                    mmr_root: None,
+                        },
                 });
             }
         }
@@ -1658,7 +1686,8 @@ pub(crate) mod tests {
                     version,
                     edges: Some(Vec::new()),
                     base_event: None,
-                }),
+                mmr_root: None,
+                    }),
                 bitcoin_merged_mining_header: Some(Bytes::from(vec![0; 80])),
                 ..standard_test_header()
             };
@@ -2088,7 +2117,8 @@ pub(crate) mod tests {
                 version: 1,
                 edges: None,
                 base_event: None,
-            }),
+            mmr_root: None,
+                }),
             ..standard_test_header()
         };
         let mut written = Vec::new();
@@ -2926,6 +2956,14 @@ mod versioned_wire_header_tests {
                             mmr_root: *mmr_root,
                         }
                     }
+                    BlockHeaderExtension::V4 { base_event, mmr_root, .. } => {
+                        BlockHeaderExtension::V4 {
+                            logs_bloom: bloom,
+                            edges: edges.clone(),
+                            base_event: base_event.clone(),
+                            mmr_root: *mmr_root,
+                        }
+                    }
                 },
                 match &extension {
                     BlockHeaderExtension::V1 { logs_bloom, .. } => BlockHeaderExtension::V2 {
@@ -2939,6 +2977,15 @@ mod versioned_wire_header_tests {
                     },
                     // A V3 offered as the V2 it extends: same bloom, no root.
                     BlockHeaderExtension::V3 { logs_bloom, base_event, .. } => {
+                        BlockHeaderExtension::V2 {
+                            logs_bloom: logs_bloom.clone(),
+                            edges,
+                            base_event: base_event.clone(),
+                        }
+                    }
+                    // A tagged body offered untagged: the same fields, laid
+                    // out positionally, which is a different commitment.
+                    BlockHeaderExtension::V4 { logs_bloom, base_event, .. } => {
                         BlockHeaderExtension::V2 {
                             logs_bloom: logs_bloom.clone(),
                             edges,
@@ -3206,8 +3253,9 @@ mod versioned_wire_header_tests {
             Some(HeaderVersionFields {
                 version: 2,
                 edges: Some(vec![]),
-                base_event: None
-            })
+                base_event: None,
+            mmr_root: None,
+                })
         );
 
         let mainnet = crate::config::ActivationHeights::mainnet();
@@ -3320,7 +3368,8 @@ mod versioned_wire_header_tests {
                 version,
                 edges,
                 base_event,
-            })
+            mmr_root: None,
+                })
         };
         let base_event = || Some(Bytes::from_static(b"base event"));
         let versions = [
@@ -3350,6 +3399,7 @@ mod versioned_wire_header_tests {
                         rskip144: from(has(|v| v.edges.is_some())),
                         rskip535: from(has(|v| v.base_event.is_some())),
                         rskip_mmr: None,
+            rskip_tagged_extension: None,
             base_event_recovery_below: None,
                         ..crate::config::ActivationHeights::testnet()
                     };
@@ -3460,8 +3510,9 @@ mod versioned_wire_header_tests {
                 v0.version_fields,
                 Some(HeaderVersionFields {
                     version: 0,
+                    mmr_root: None,
                     ..v2.clone()
-                })
+                    })
             );
             assert_eq!(v0.logs_bloom, full.logs_bloom);
             // Either encoding: the fields as sent, but for the version.
@@ -3491,6 +3542,7 @@ mod versioned_wire_header_tests {
         let with_535 = crate::config::ActivationHeights {
             rskip535: Some(0),
             rskip_mmr: None,
+            rskip_tagged_extension: None,
             base_event_recovery_below: None,
             ..crate::config::ActivationHeights::testnet()
         };
@@ -3557,8 +3609,9 @@ mod versioned_wire_header_tests {
             Some(HeaderVersionFields {
                 version: 0,
                 edges: None,
-                base_event: None
-            })
+                base_event: None,
+            mmr_root: None,
+                })
         );
         assert_eq!(
             v0.kept().unwrap().logs_bloom,
@@ -3715,7 +3768,8 @@ mod versioned_wire_header_tests {
                 version,
                 edges: edges.clone(),
                 base_event: base_event.clone(),
-            }),
+            mmr_root: None,
+                }),
             ..v2.clone()
         };
         for version in [0, 2] {
@@ -3762,8 +3816,9 @@ mod versioned_wire_header_tests {
             Some(HeaderVersionFields {
                 version: 0,
                 edges: None,
-                base_event: None
-            })
+                base_event: None,
+            mmr_root: None,
+                })
         );
         assert_eq!(stored(&compressed, &testnet).unwrap(), compressed);
         // But not one whose slot 6 names version 1 or 2, which rskj reads
@@ -3777,7 +3832,8 @@ mod versioned_wire_header_tests {
                     version,
                     edges: None,
                     base_event: None,
-                }),
+                mmr_root: None,
+                    }),
                 ..compressed.clone()
             };
             assert!(stored(&neither, &testnet).is_err());

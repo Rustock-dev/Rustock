@@ -315,7 +315,8 @@ fn an_uncles_kept_fields_print_as_rskj_holds_them() {
         version: 2,
         edges: Some(vec![2, 5]),
         base_event: Some(Bytes::from_static(&[0xee])),
-    });
+    mmr_root: None,
+        });
     let block = crate::helpers::BlockResultDto::from_header(&uncle, B256::ZERO, U256::ZERO);
     let block = serde_json::to_value(block).unwrap();
     assert_eq!(block["sha3Uncles"], json!("0xaaaaaa"));
@@ -341,7 +342,8 @@ fn an_uncles_kept_fields_print_as_rskj_holds_them() {
         version: 2,
         edges: None,
         base_event: Some(Bytes::new()),
-    });
+    mmr_root: None,
+        });
     let block = crate::helpers::BlockResultDto::from_header(&uncle, B256::ZERO, U256::ZERO);
     assert_eq!((block.rsk_pte_edges, block.base_event), (None, None));
 }

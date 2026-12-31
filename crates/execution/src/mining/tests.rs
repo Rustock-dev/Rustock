@@ -60,6 +60,7 @@ fn test_chain_config() -> Arc<ChainConfig> {
             rskip_umm: None,
             rskip535: None,
             rskip_mmr: None,
+            rskip_tagged_extension: None,
             base_event_recovery_below: None,
         },
         genesis_spec: None,
@@ -2665,7 +2666,8 @@ mod partitioned_templates {
                 version,
                 edges,
                 base_event,
-            })
+            mmr_root: None,
+                })
         };
         let parallel = RskHardforkConfig::all_active_parallel(33);
         let parallel_without_535 = parallel

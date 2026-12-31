@@ -9138,7 +9138,8 @@ mod tests {
             version: 1,
             edges: Some(vec![1, 2]),
             base_event: None,
-        });
+        mmr_root: None,
+            });
         // Testnet's gas limit: each parallel sublist gets 1,000,000 of it. At
         // 10,000,000 or less they would get none, and no block could split.
         header.gas_limit = U256::from(12_000_000);
@@ -9234,7 +9235,8 @@ mod tests {
             version: 1,
             edges: Some(vec![1, 2]),
             base_event: None,
-        });
+        mmr_root: None,
+            });
 
         let tx = |nonce: u64, to: u8| rustock_core::Transaction {
             nonce,
@@ -9315,7 +9317,8 @@ mod tests {
             version: 1,
             edges: Some(vec![1, 2]),
             base_event: None,
-        });
+        mmr_root: None,
+            });
 
         let tx = |to: &Address| rustock_core::Transaction {
             nonce: 0,
@@ -9395,7 +9398,8 @@ mod tests {
             version: 1,
             edges: Some(edges.to_vec()),
             base_event: None,
-        });
+        mmr_root: None,
+            });
         (header, transactions, root, store)
     }
 
@@ -16360,7 +16364,8 @@ bf09f6e52420834e8e0e0b1a6df563aba550cf7f99e9724264187c45dcf3d73e8585a0e35196\
             version: 1,
             edges: Some(vec![1, 2]),
             base_event: None,
-        });
+        mmr_root: None,
+            });
         header.gas_limit = U256::from(12_000_000);
         let tx = |to: &Address| rustock_core::Transaction {
             gas_limit: U256::from(500_000),

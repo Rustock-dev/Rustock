@@ -2662,7 +2662,8 @@ mod tests {
                     version: 0,
                     edges: Some(vec![1]),
                     base_event: Some(Bytes::new()),
-                }),
+                mmr_root: None,
+                    }),
                 ..dummy_header(number)
             }
             .with_activations(&regtest)

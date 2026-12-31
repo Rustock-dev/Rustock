@@ -91,6 +91,35 @@ pub enum ValidationError {
     #[error("Header version is {got}, but block {number} requires {required}")]
     HeaderVersionMismatch { number: u64, required: u8, got: u8 },
 
+    /// The MMR root a header carries is not the one its ancestors produce.
+    ///
+    /// A difference here is a claim about history, not a formatting fault:
+    /// the header commits to a set of ancestors this node did not accumulate.
+    /// Every light client that trusted the header would then draw inclusion
+    /// proofs against a chain the node does not have.
+    #[error("Block {number} commits to MMR root {got}, but its ancestors produce {expected}")]
+    MmrRootMismatch {
+        number: u64,
+        expected: B256,
+        got: B256,
+    },
+
+    /// A header at or above the activation height carries no MMR root at all.
+    ///
+    /// Separate from a mismatch because the causes differ: a missing root is
+    /// a header built by something that does not know about the commitment,
+    /// where a wrong one is a header making a false claim.
+    #[error("Block {number} is at or above the MMR activation but carries no root")]
+    MmrRootMissing { number: u64 },
+
+    /// A header below the activation height carries an MMR root.
+    ///
+    /// Accepting it would let a miner start the commitment early, and the
+    /// first block above activation would then disagree with every node that
+    /// had not.
+    #[error("Block {number} is below the MMR activation but carries a root")]
+    MmrRootPremature { number: u64 },
+
     /// rskj `BlockValidatorImpl.isValid`: `if (block.isGenesis()) return false`.
     ///
     /// Not a statement that the chain's genesis is wrong. It is the validator

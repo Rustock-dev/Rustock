@@ -97,6 +97,13 @@ pub struct ActivationHeights {
     /// draft. With RSKIP351 it makes a header version 3, and it presumes
     /// RSKIP535, whose base event version 3 carries unchanged.
     pub rskip_mmr: Option<u64>,
+
+    /// Height at which tagged header extensions activate, or `None` where
+    /// they never do -- which is every built-in chain today, the RSKIP being
+    /// a draft. It makes a header version 4, whose extension carries the same
+    /// fields as version 3 but names each by an id rather than by its
+    /// position.
+    pub rskip_tagged_extension: Option<u64>,
 }
 
 /// Process-wide activation heights, consulted by block-hash computation
@@ -195,6 +202,9 @@ impl ActivationHeights {
         // it, so the highest reached height names the layout. With
         // `rskip_mmr` unset this answers exactly as the two-way match it
         // replaces did.
+        if Self::reached(self.rskip_tagged_extension, number) {
+            return 4;
+        }
         if Self::reached(self.rskip_mmr, number) {
             return 3;
         }
@@ -226,6 +236,7 @@ impl ActivationHeights {
             // reference.conf: `rskip535 = -1`, which main.conf keeps.
             rskip535: None,
             rskip_mmr: None,
+            rskip_tagged_extension: None,
             base_event_recovery_below: None,
         }
     }
@@ -255,6 +266,7 @@ impl ActivationHeights {
             rskip535: Some(7_604_200),
             // BlockFactory.BASE_EVENT_RECOVERY_UPPER_BOUND, testnet's alone.
             rskip_mmr: None,
+            rskip_tagged_extension: None,
             base_event_recovery_below: Some(7_800_000),
         }
     }
@@ -290,6 +302,7 @@ impl ActivationHeights {
             // regtest.conf: `rskip535 = 1`.
             rskip535: Some(1),
             rskip_mmr: None,
+            rskip_tagged_extension: None,
             base_event_recovery_below: None,
         }
     }
@@ -1230,10 +1243,46 @@ mod tests {
             ("regtest", ActivationHeights::regtest()),
         ] {
             assert_eq!(h.rskip_mmr, None, "{name} has an MMR activation height");
+            assert_eq!(
+                h.rskip_tagged_extension, None,
+                "{name} has a tagged-extension activation height"
+            );
             for number in [1u64, 100, 10_000, 1_000_000, 7_604_200, 9_999_999, u64::MAX] {
-                assert_ne!(h.header_version(number), 3, "{name} #{number}");
+                assert!(
+                    h.header_version(number) < 3,
+                    "{name} #{number} calls for version {}",
+                    h.header_version(number)
+                );
             }
         }
+    }
+
+    /// Tagged extensions make a header version 4 from their activation
+    /// block, and take precedence over the MMR height: a tagged body carries
+    /// the root as one of its fields, so there is no height at which both
+    /// layouts apply.
+    #[test]
+    fn a_tagged_height_makes_the_header_version_four_from_that_block() {
+        let mut h = ActivationHeights::regtest();
+        h.rskip_tagged_extension = Some(900);
+        assert_eq!(h.header_version(899), 2);
+        assert_eq!(h.header_version(900), 4);
+        assert_eq!(h.header_version(901), 4);
+
+        // With both set, every block from the tagged height is version 4 and
+        // every block between the two heights is version 3.
+        h.rskip_mmr = Some(500);
+        assert_eq!(h.header_version(499), 2);
+        assert_eq!(h.header_version(500), 3);
+        assert_eq!(h.header_version(899), 3);
+        assert_eq!(h.header_version(900), 4);
+
+        // A tagged height at or below the MMR height leaves no version-3
+        // range at all, which is the ordinary case for a chain that never
+        // shipped the positional layout.
+        h.rskip_tagged_extension = Some(500);
+        assert_eq!(h.header_version(499), 2);
+        assert_eq!(h.header_version(500), 4);
     }
 
     /// Setting the height is the only thing that changes the answer, and it

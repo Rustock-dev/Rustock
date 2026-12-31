@@ -103,6 +103,39 @@ impl MmrChain {
         Some(self.mmr.root_commitment().unwrap_or(B256::ZERO))
     }
 
+    /// Check that `header` commits to the accumulator as it stands.
+    ///
+    /// Call this with the accumulator already advanced to `header` -- that
+    /// is, after [`Self::advance_to`] for this header -- so that
+    /// [`Self::root_for`] is the root the header must carry.
+    ///
+    /// The three outcomes are kept apart because their causes differ. A
+    /// mismatch is a header making a false claim about its own ancestry. A
+    /// missing root is a header built by something that does not know about
+    /// the commitment. A premature root is a miner starting it early, which
+    /// would put the first block above activation out of step with every node
+    /// that had not.
+    pub fn check(&self, header: &Header) -> Result<(), crate::validation::ValidationError> {
+        use crate::validation::ValidationError;
+
+        let carried = header.extension().and_then(|e| e.mmr_root());
+        match (self.root_for(header.number), carried) {
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err(ValidationError::MmrRootPremature {
+                number: header.number,
+            }),
+            (Some(_), None) => Err(ValidationError::MmrRootMissing {
+                number: header.number,
+            }),
+            (Some(expected), Some(got)) if expected == got => Ok(()),
+            (Some(expected), Some(got)) => Err(ValidationError::MmrRootMismatch {
+                number: header.number,
+                expected,
+                got,
+            }),
+        }
+    }
+
     /// Advance the accumulator to stand where `header` needs it.
     ///
     /// `parent` is `header`'s parent, `parent_work` what the parent adds to
@@ -346,6 +379,113 @@ mod tests {
             );
             assert_eq!(resumed.tip(), straight.tip());
         }
+    }
+
+    /// Give `header` a version-3 extension carrying `root`.
+    fn commit_to(header: &mut Header, root: B256) {
+        header.version_fields = Some(crate::types::header::HeaderVersionFields {
+            version: 3,
+            edges: None,
+            base_event: Some(alloy_primitives::Bytes::new()),
+            mmr_root: Some(root),
+        });
+        header.extension_data = None;
+        header.cached_hash = None;
+    }
+
+    /// A header committing to the accumulator the node built passes, and one
+    /// off by a single bit does not.
+    #[test]
+    fn a_header_must_commit_to_the_accumulator_its_ancestors_produce() {
+        use crate::validation::ValidationError;
+        let headers = chain(12);
+        let c = driven(&headers, 4, 9);
+        let root = c.root_for(9).unwrap();
+
+        let mut good = headers[9].clone();
+        commit_to(&mut good, root);
+        assert_eq!(c.check(&good), Ok(()));
+
+        let mut wrong = headers[9].clone();
+        let mut off = root;
+        off.0[31] ^= 1;
+        commit_to(&mut wrong, off);
+        assert_eq!(
+            c.check(&wrong),
+            Err(ValidationError::MmrRootMismatch {
+                number: 9,
+                expected: root,
+                got: off
+            })
+        );
+    }
+
+    /// At or above activation a header must carry a root, and below it must
+    /// not. The two are separate outcomes because their causes differ: one is
+    /// software that does not know about the commitment, the other a miner
+    /// starting it early.
+    #[test]
+    fn a_root_is_required_above_activation_and_refused_below_it() {
+        use crate::validation::ValidationError;
+        let headers = chain(12);
+
+        // Above activation, carrying nothing.
+        let c = driven(&headers, 4, 9);
+        assert_eq!(
+            c.check(&headers[9]),
+            Err(ValidationError::MmrRootMissing { number: 9 })
+        );
+
+        // Below activation, carrying a root.
+        let below = MmrChain::new(8);
+        let mut early = headers[5].clone();
+        commit_to(&mut early, B256::repeat_byte(0x11));
+        assert_eq!(
+            below.check(&early),
+            Err(ValidationError::MmrRootPremature { number: 5 })
+        );
+
+        // Below activation, carrying nothing: the ordinary pre-fork block.
+        assert_eq!(below.check(&headers[5]), Ok(()));
+    }
+
+    /// The activation block commits to 32 zero bytes, and anything else at
+    /// that height is a mismatch rather than an absence.
+    #[test]
+    fn the_activation_block_must_commit_to_the_zero_root() {
+        use crate::validation::ValidationError;
+        let headers = chain(12);
+        let c = driven(&headers, 4, 4);
+
+        let mut zero = headers[4].clone();
+        commit_to(&mut zero, B256::ZERO);
+        assert_eq!(c.check(&zero), Ok(()));
+
+        let mut other = headers[4].clone();
+        commit_to(&mut other, B256::repeat_byte(0x01));
+        assert_eq!(
+            c.check(&other),
+            Err(ValidationError::MmrRootMismatch {
+                number: 4,
+                expected: B256::ZERO,
+                got: B256::repeat_byte(0x01)
+            })
+        );
+    }
+
+    /// A header checked against an accumulator standing one block short is
+    /// refused. Nothing else catches this: the accumulator is valid, the
+    /// header is valid, and only the root ties them to the same height.
+    #[test]
+    fn an_accumulator_one_block_behind_refuses_the_header() {
+        let headers = chain(12);
+        let right = driven(&headers, 4, 9);
+        let behind = driven(&headers, 4, 8);
+
+        let mut header = headers[9].clone();
+        commit_to(&mut header, right.root_for(9).unwrap());
+        assert_eq!(right.check(&header), Ok(()));
+        assert!(behind.check(&header).is_err());
     }
 
     /// The work a leaf carries is what the caller gives it, not the block's

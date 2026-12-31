@@ -1937,7 +1937,8 @@ mod tests {
             version: 1,
             edges: Some(vec![1, 2]),
             base_event: None,
-        });
+        mmr_root: None,
+            });
         let block = Block { header, transactions: vec![tx], ommers: vec![] };
 
         let processor = BlockProcessor::new(RskHardforkConfig::testnet(), block_store);
@@ -1961,7 +1962,8 @@ mod tests {
                 version: 1,
                 edges,
                 base_event: None,
-            });
+            mmr_root: None,
+                });
             Block {
                 header,
                 transactions: vec![Transaction::remasc(8_000_000)],
@@ -2120,7 +2122,8 @@ mod tests {
             version: 1,
             edges: Some(vec![1]),
             base_event: None,
-        });
+        mmr_root: None,
+            });
         let block = Block {
             header,
             transactions: vec![tx],
@@ -2184,7 +2187,8 @@ mod tests {
             version: 1,
             edges: Some(vec![1]),
             base_event: None,
-        });
+        mmr_root: None,
+            });
         let block = Block {
             header,
             transactions,
@@ -2271,7 +2275,8 @@ mod tests {
                 version: 1,
                 edges: Some(edges),
                 base_event: None,
-            });
+            mmr_root: None,
+                });
         }
         (Block { header, transactions: vec![tx], ommers: vec![] }, root, store, block_store)
     }

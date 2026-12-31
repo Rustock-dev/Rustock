@@ -44,6 +44,7 @@ pub(super) fn heights(turn_on: impl FnOnce(&mut ActivationHeights)) -> Activatio
         rskip_umm: None,
         rskip535: None,
         rskip_mmr: None,
+            rskip_tagged_extension: None,
             base_event_recovery_below: None,
     };
     turn_on(&mut heights);
@@ -87,7 +88,8 @@ fn versioned(
         version,
         edges: edges.map(<[i16]>::to_vec),
         base_event: base_event.map(Bytes::copy_from_slice),
-    });
+    mmr_root: None,
+        });
     header
 }
 
