@@ -437,6 +437,11 @@ struct Trailer<'h, 'a> {
     version: Option<u8>,
     edges: Option<Vec<i16>>,
     base_event: Option<Bytes>,
+    /// From the MMR activation on, in this node's stored layout only. The
+    /// wire encodings carry it inside the extension, which the commitment in
+    /// slot 6 names; a stored header holds its fields literally and so must
+    /// hold this one too.
+    mmr_root: Option<Bytes>,
     mining: &'h [crate::rskj_rlp::Element<'a>],
     compressed: bool,
 }
@@ -498,6 +503,9 @@ impl<'h, 'a> Trailer<'h, 'a> {
             version,
             edges,
             base_event,
+            // The wire forms carry the root inside the extension, which the
+            // commitment in slot 6 names, so there is none to read here.
+            mmr_root: None,
             mining: rest,
             compressed,
         })
@@ -526,10 +534,19 @@ impl<'h, 'a> Trailer<'h, 'a> {
                 mining: &rest[umm + 1..],
                 ..Self::read(&rest[..umm], slot6, activations, number, true)?
             }),
-            Some(Element::Item([STORED_LAYOUT, version @ 0..=2])) => {
+            Some(Element::Item([STORED_LAYOUT, version @ 0..=4])) => {
                 let unstored = || refused("a stored header in no layout this node writes");
-                let [edges, base_event, mining @ ..] = rest.get(umm + 1..).unwrap_or_default()
-                else {
+                // From version 3 a fourth element holds the MMR root, empty
+                // where the header has none.
+                let (root_held, after) = if *version >= 3 {
+                    let [root, rest @ ..] = rest.get(umm + 1..).unwrap_or_default() else {
+                        return Err(unstored());
+                    };
+                    (Some(root), rest)
+                } else {
+                    (None, rest.get(umm + 1..).unwrap_or_default())
+                };
+                let [edges, base_event, mining @ ..] = after else {
                     return Err(unstored());
                 };
                 // An empty list where a header has no such field.
@@ -540,6 +557,7 @@ impl<'h, 'a> Trailer<'h, 'a> {
                     field => Some(field),
                 };
                 let (edges, base_event) = (held(edges), held(base_event));
+                let mmr_root = root_held.and_then(held);
                 // What rskj reads at the header's height: in full, the edges
                 // where RSKIP-144 is active and a base event where RSKIP-535
                 // is, which a V1 ignores; compressed, a V0 with neither, whose
@@ -562,6 +580,7 @@ impl<'h, 'a> Trailer<'h, 'a> {
                     edges: edges.map(|edges| rlp_to_shorts(edges.raw_data())),
                     base_event: base_event
                         .map(|base_event| Bytes::copy_from_slice(base_event.raw_data())),
+                    mmr_root: mmr_root.map(|r| Bytes::copy_from_slice(r.raw_data())),
                     mining,
                     compressed: false,
                 })
@@ -834,6 +853,14 @@ impl Header {
                 // then the edges and the base event, each an empty list
                 // where the header has none.
                 [STORED_LAYOUT, v.version].as_slice().encode(&mut list);
+                // From version 3, the root leads the other two, so a reader
+                // knows its width before it reaches them.
+                if v.version >= 3 {
+                    match &v.mmr_root {
+                        Some(root) => root.as_slice().encode(&mut list),
+                        None => list.push(alloy_rlp::EMPTY_LIST_CODE),
+                    }
+                }
                 match &edges {
                     Some(edges) => list.extend_from_slice(edges),
                     None => list.push(alloy_rlp::EMPTY_LIST_CODE),
@@ -1050,6 +1077,7 @@ impl Header {
             version,
             edges,
             base_event,
+            mmr_root,
             mining,
             compressed,
         } = match form {
@@ -1100,6 +1128,22 @@ impl Header {
                         base_event,
                     mmr_root: None,
                         },
+                    // Only this node's own stored layout carries a root
+                    // literally, and so only it can name version 3 or 4
+                    // here. On the wire the root rides in the extension,
+                    // which the commitment in slot 6 names, and a version
+                    // byte rskj does not know still reads as version 0 --
+                    // `BlockHeaderV0` -- which is the parity the tests below
+                    // pin.
+                    3 | 4 if matches!(form, HeaderForm::Stored) => HeaderVersionFields {
+                        version,
+                        edges,
+                        base_event,
+                        mmr_root: mmr_root
+                            .as_ref()
+                            .filter(|r| r.len() == 32)
+                            .map(|r| B256::from_slice(r)),
+                    },
                     _ => HeaderVersionFields {
                         version: 0,
                         edges,

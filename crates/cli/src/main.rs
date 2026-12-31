@@ -4204,13 +4204,30 @@ async fn run(local_offset: Option<time::UtcOffset>) -> Result<()> {
                 rustock_execution::bridge::constants::BridgeConstants::rskj_regtest(),
             );
         }
-        let builder = rustock_execution::BlockTemplateBuilder::new(
+        let mut builder = rustock_execution::BlockTemplateBuilder::new(
             Arc::new(miner_processor),
             trie_store_for_pool.clone(),
             config.clone(),
             hardfork_cfg.clone(),
             mining_config,
         );
+        // From the height the commitment activates, every block this node
+        // mines must carry the root its ancestors produce. The accumulator is
+        // rebuilt from the nearest checkpoint on the parent's own branch, then
+        // carried one block further by the leaf for the parent itself -- the
+        // leaf whose `difficultyNext` is the difficulty of the block being
+        // built, which is why this runs here rather than before the template
+        // settles it.
+        if let Some(activation) = config.activation_heights.rskip_mmr.or(
+            config.activation_heights.rskip_tagged_extension,
+        ) {
+            let store = store.clone();
+            let provider: rustock_execution::mining::template::MmrRootProvider =
+                Arc::new(move |header: &rustock_core::Header, parent: &rustock_core::Header| {
+                    mmr_root_for(&store, activation, header, parent)
+                });
+            builder = builder.with_mmr_root(provider);
+        }
         // What the sync service's import path does for a block that arrived
         // from a peer, done here for one this node mined; then what rskj's
         // `EthereumImpl.addNewMinedBlock` does with a mined block once it is
@@ -4833,6 +4850,13 @@ fn apply_chain_options(mut config: ChainConfig, args: &Args) -> Result<ChainConf
             }
             // The header's layout alone reads it.
             "rskipUMM" => config.activation_heights.rskip_umm = height,
+            // Draft RSKIPs with no ladder entry: the header's layout is the
+            // only thing that reads either, so they are not pushed to the
+            // overrides the ladder consults.
+            "rskipMMR" => config.activation_heights.rskip_mmr = height,
+            "rskipTaggedExtension" => {
+                config.activation_heights.rskip_tagged_extension = height
+            }
             _ => config.consensus_rule_overrides.push((name, height)),
         }
     }
@@ -4902,7 +4926,16 @@ fn load_or_build_state(
         }
     }
 
-    build_genesis_state(config, trie_store)
+    let root = build_genesis_state(config, trie_store)?;
+    // `save` writes into whatever buffering the store does, and the epoch
+    // backends buffer until something flushes them. On a node that executes a
+    // block that is the committer, a few blocks in; on one stopped before it
+    // executes anything it is nothing at all, which leaves a trie directory
+    // whose own genesis root cannot be read back. Flushing here makes the
+    // post-condition -- the returned root is in the store -- true on return,
+    // whichever backend is behind it.
+    trie_store.flush();
+    Ok(root)
 }
 
 /// Build the genesis state trie from the chain config's alloc entries.
@@ -5116,6 +5149,131 @@ fn trie_is_missing(
 /// bulk replay -- the reason it is a switch at all -- turns off for itself.
 /// The headers are here: the walk writes those under the checkpoint, and
 /// pruning keeps thousands more than 449.
+/// The MMR root the block being built must commit to.
+///
+/// The accumulator for `header` covers the blocks at `A ..= header.number-1`,
+/// so it is the parent's accumulator carried one leaf further: the leaf for
+/// the parent itself. That leaf's `difficultyNext` is `header`'s own
+/// difficulty, which is why this cannot be computed before the template
+/// settles it.
+///
+/// A leaf's work is what the block added to the chain's total -- its own
+/// difficulty and that of every uncle it credits. Rather than recompute it,
+/// this takes the difference between the parent's stored total and its
+/// parent's, which is by construction the quantity this node already
+/// credited. Recomputing would be a second chance to disagree with rskj
+/// about which uncles count.
+fn mmr_root_for(
+    store: &Arc<BlockStore>,
+    activation: u64,
+    header: &rustock_core::Header,
+    parent: &rustock_core::Header,
+) -> Result<alloy_primitives::B256, String> {
+    use alloy_primitives::B256;
+    use rustock_storage::BlockRef;
+    use rustock_sync::mmr_resume::{resume_mmr, CheckpointView};
+
+    struct View<'a>(&'a BlockStore);
+    impl rustock_sync::rollback::ChainView for View<'_> {
+        fn header(&self, hash: B256) -> Option<rustock_core::Header> {
+            self.0.header(hash).ok().flatten()
+        }
+        fn canonical_hash(&self, number: u64) -> Option<B256> {
+            self.0.canonical_hash(number).ok().flatten()
+        }
+        fn has_state(&self, _root: B256) -> bool {
+            true
+        }
+    }
+    impl CheckpointView for View<'_> {
+        fn mmr_checkpoint(&self, at: BlockRef) -> Option<rustock_core::types::mmr::Mmr> {
+            self.0.mmr_checkpoint(at.number, at.hash).ok().flatten()
+        }
+    }
+
+    // Below the activation block there is no accumulator; at it there is an
+    // empty one, whose root is 32 zero bytes.
+    if header.number <= activation {
+        return Ok(B256::ZERO);
+    }
+
+    let view = View(store.as_ref());
+    let parent_hash = header.parent_hash;
+    let resumed = resume_mmr(&view, activation, BlockRef::new(parent.number, parent_hash))
+        .map_err(|e| format!("rebuilding the accumulator for #{}: {e:?}", header.number))?;
+
+    let mut chain = resumed.chain;
+    let mut path = resumed.replay.into_iter();
+    let mut previous = path
+        .next()
+        .and_then(|at| view_header(store, at.hash))
+        .ok_or_else(|| "the accumulator's own block is not held".to_string())?;
+    for at in path {
+        let next = view_header(store, at.hash)
+            .ok_or_else(|| format!("#{} is not held", at.number))?;
+        let work = credited_work(store, &previous)?;
+        chain
+            .advance_to(&next, &previous, work)
+            .map_err(|e| format!("replaying #{}: {e}", at.number))?;
+        previous = next;
+    }
+
+    // `chain` now stands where the parent's own header commits, so this is
+    // the accumulator a checkpoint at the parent means. Writing it here keeps
+    // the walk above bounded by the interval instead of by the distance back
+    // to the activation block, which would otherwise grow with every block.
+    const CHECKPOINT_EVERY: u64 = 64;
+    if parent.number % CHECKPOINT_EVERY == 0 {
+        if let Err(e) = store.set_mmr_checkpoint(parent.number, parent_hash, chain.mmr()) {
+            // A checkpoint is an optimisation: losing one costs a longer walk
+            // next time, not a wrong root.
+            tracing::warn!("could not checkpoint the MMR at #{}: {e}", parent.number);
+        }
+    }
+
+    // One more: the leaf for the parent, which only the block being built can
+    // supply a next difficulty for.
+    let work = credited_work(store, parent)?;
+    chain
+        .advance_to(header, parent, work)
+        .map_err(|e| format!("appending the leaf for #{}: {e}", parent.number))?;
+
+    chain
+        .root_for(header.number)
+        .ok_or_else(|| format!("#{} is below the activation height", header.number))
+}
+
+fn view_header(
+    store: &Arc<BlockStore>,
+    hash: alloy_primitives::B256,
+) -> Option<rustock_core::Header> {
+    store.header(hash).ok().flatten()
+}
+
+/// What `block` added to the chain's total difficulty, read back rather than
+/// recomputed. Genesis has no parent to difference against, so it stands for
+/// its own total.
+fn credited_work(
+    store: &Arc<BlockStore>,
+    block: &rustock_core::Header,
+) -> Result<alloy_primitives::U256, String> {
+    let hash = block.hash();
+    let total = store
+        .total_difficulty(hash)
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("#{} has no stored total difficulty", block.number))?;
+    if block.number == 0 {
+        return Ok(total);
+    }
+    let parent_total = store
+        .total_difficulty(block.parent_hash)
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("#{}'s parent has no stored total difficulty", block.number))?;
+    Ok(total.saturating_sub(parent_total))
+}
+
 fn rule_keeping_processor(
     hardfork_cfg: &rustock_execution::RskHardforkConfig,
     store: &Arc<BlockStore>,

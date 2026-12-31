@@ -123,6 +123,11 @@ pub enum TemplateError {
     /// can carry fork-detection data the validator takes.
     #[error("no block on this parent can be valid: {0}")]
     ForkDetection(ValidationError),
+    /// The height calls for a header version that commits to an MMR root,
+    /// and none could be had. Building the block anyway would emit a header
+    /// every node refuses, this one included.
+    #[error("the MMR root for this block could not be obtained: {0}")]
+    MmrRoot(String),
 }
 
 /// A transaction waiting to be mined, with its sender already recovered.
@@ -164,12 +169,26 @@ impl PendingTransactionSource for NoPendingTransactions {
     }
 }
 
+/// Supplies the MMR root for a block being built.
+///
+/// Called with the header under construction and its parent, after the
+/// block's own difficulty is settled, because the leaf the accumulator
+/// appends for the parent carries that difficulty as its `difficultyNext`.
+///
+/// It is a callback rather than something this builder computes because the
+/// accumulator is rebuilt by walking the chain, and that walk lives in
+/// `rustock-sync`, which depends on this crate. Handing the answer down keeps
+/// the dependency pointing one way.
+pub type MmrRootProvider =
+    Arc<dyn Fn(&Header, &Header) -> Result<B256, String> + Send + Sync>;
+
 pub struct BlockTemplateBuilder {
     processor: Arc<BlockProcessor>,
     trie_store: Arc<dyn TrieStore>,
     chain_config: Arc<ChainConfig>,
     hardfork_cfg: RskHardforkConfig,
     mining_config: MiningConfig,
+    mmr_root: Option<MmrRootProvider>,
 }
 
 impl BlockTemplateBuilder {
@@ -180,7 +199,25 @@ impl BlockTemplateBuilder {
         hardfork_cfg: RskHardforkConfig,
         mining_config: MiningConfig,
     ) -> Self {
-        Self { processor, trie_store, chain_config, hardfork_cfg, mining_config }
+        Self {
+            processor,
+            trie_store,
+            chain_config,
+            hardfork_cfg,
+            mining_config,
+            mmr_root: None,
+        }
+    }
+
+    /// This builder, supplying the MMR root from `provider`.
+    ///
+    /// Required from the height the commitment activates: a header the
+    /// version calls version 3 or 4 without a root is not a block any node
+    /// will accept, so building one without a provider fails rather than
+    /// emitting a header that cannot be mined into the chain.
+    pub fn with_mmr_root(mut self, provider: MmrRootProvider) -> Self {
+        self.mmr_root = Some(provider);
+        self
     }
 
     pub fn mining_config(&self) -> &MiningConfig {
@@ -382,12 +419,28 @@ impl BlockTemplateBuilder {
         // sublists either.
         let version = heights.header_version(number);
         if version > 0 {
+            // The root is taken before execution because it commits to the
+            // ancestry, which execution does not touch. Its absence is an
+            // error rather than an empty field: a version that names a
+            // commitment and a header that carries none is a block refused
+            // by every node, including this one.
+            let mmr_root = if version >= 3 {
+                let provider = self.mmr_root.as_ref().ok_or_else(|| {
+                    TemplateError::MmrRoot(format!(
+                        "#{number} calls for header version {version}, which commits \
+                         to one, but no provider was given"
+                    ))
+                })?;
+                Some(provider(&header, parent).map_err(TemplateError::MmrRoot)?)
+            } else {
+                None
+            };
             header.version_fields = Some(rustock_core::types::header::HeaderVersionFields {
                 version,
                 edges,
                 base_event: None,
-            mmr_root: None,
-                });
+                mmr_root,
+            });
         }
 
         let block = Block { header: header.clone(), transactions, ommers };
