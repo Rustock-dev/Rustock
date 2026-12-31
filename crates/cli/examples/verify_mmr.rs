@@ -51,7 +51,11 @@ fn main() -> Result<()> {
         31 => rustock_core::config::ChainConfig::testnet(),
         _ => rustock_core::config::ChainConfig::regtest(),
     };
-    config.activation_heights.rskip_mmr = Some(activation);
+    if args.iter().any(|a| a == "--tagged") {
+        config.activation_heights.rskip_tagged_extension = Some(activation);
+    } else {
+        config.activation_heights.rskip_mmr = Some(activation);
+    }
     config.activation_heights.clone().install();
 
     let store = BlockStore::open_read_only(&dir).context("opening the store read-only")?;
@@ -85,6 +89,10 @@ fn main() -> Result<()> {
     let mut chain = MmrChain::new(activation);
     let mut checked = 0u64;
     let mut carried = 0u64;
+    // Which extension versions actually carried the roots. Reported because
+    // a root read through `extension()` says nothing about the layout it was
+    // read from, and the two layouts are the whole point of the distinction.
+    let mut versions: std::collections::BTreeMap<u8, u64> = Default::default();
 
     for n in activation..=to {
         let (hash, header) = at(n)?;
@@ -108,6 +116,9 @@ fn main() -> Result<()> {
                 "#{n} ({hash}) commits to {got}, but its ancestors produce {expected}"
             ),
             Some(_) => {}
+        }
+        if let Some(ext) = header.extension() {
+            *versions.entry(ext.version()).or_default() += 1;
         }
 
         // The ordering invariant, which no root comparison implies: the
@@ -133,6 +144,9 @@ fn main() -> Result<()> {
          every leaf in order"
     );
     println!("   accumulator holds {} leaf/leaves", chain.leaves());
+    for (version, count) in &versions {
+        println!("   extension version {version}: {count} block(s)");
+    }
     if let Some(root) = chain.root_for(checked) {
         println!("   root at #{checked}: {root}");
     }

@@ -2019,10 +2019,22 @@ fn main() -> Result<()> {
         .name("main".into())
         .stack_size(8 << 20)
         .spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .build()?
-                .block_on(run(local_offset))
+                .build()?;
+            let outcome = runtime.block_on(run(local_offset));
+            // Dropping a multi-threaded runtime waits for every blocking task
+            // to return, and this node's background loops do not return until
+            // they are told to shut down. On the ordinary path they already
+            // have. On a startup error they have not, so the plain drop waits
+            // for threads that are waiting for a shutdown that will never be
+            // ordered, and the process hangs with the error still in hand --
+            // `--mine` without `--mining-coinbase` reported nothing at all and
+            // sat there with its RPC port unbound. Bounding the wait means a
+            // failure is always reported, and a clean shutdown, which is
+            // already finished by this point, still costs nothing.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+            outcome
         })?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -2040,6 +2052,13 @@ async fn run(local_offset: Option<time::UtcOffset>) -> Result<()> {
         apply_file_config(&matches, &file, &mut args);
     }
     let args = args;
+
+    // Operator errors are judged here, before the node opens a store or
+    // starts a service, so they are answered in the terminal the operator is
+    // still looking at rather than from inside a half-started node.
+    if args.mine && args.mining_coinbase.is_none() {
+        anyhow::bail!("--mine requires --mining-coinbase: a miner must say where its rewards go");
+    }
 
     // Before anything opens a store: every parallel read in the node reads
     // this, and it is meant to be set once.
